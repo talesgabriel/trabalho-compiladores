@@ -9,8 +9,9 @@ cuida da semântica que não tem equivalente direto em Python:
     sobre tipos nativos do Python (int, float, str, list, dict);
   - records, enums, Set ordenado, listas de tamanho fixo e constantes;
   - exceções de Dart (FormatException, RangeError, StateError...);
-  - Iterable preguiçoso.
+  - Iterable preguiçoso, geradores sync* / async* e Future / async / await.
 """
+import asyncio
 import builtins
 import collections
 import decimal
@@ -430,6 +431,8 @@ def dart_exc(e):
         return DAssertionError(str(e) or None)
     if isinstance(e, ValueError):
         return FormatException(str(e))
+    if isinstance(e, asyncio.TimeoutError):
+        return TimeoutException(str(e) or None)
     return e
 
 
@@ -546,6 +549,15 @@ def hash_all(*vals):
     return hash(tuple(vals))
 
 
+def no_match(v):
+    raise StateError('No pattern matched the value: %s' % dstr(v))
+
+
+def rec_shape(v, npos, nomes=()):
+    """O valor é um record com npos campos posicionais e esses campos nomeados?"""
+    return isinstance(v, Record) and len(v._pos) == npos and set(v._nom) == set(nomes)
+
+
 def set_attr(obj, nome, valor):
     setattr(obj, nome, valor)
     return valor
@@ -603,8 +615,27 @@ _TIPOS = {
     'Exception': lambda v: isinstance(v, DartExceptionBase),
     'Error': lambda v: isinstance(v, ErrorBase),
     'Type': lambda v: isinstance(v, DartType),
+    'Future': lambda v: isinstance(v, Future),
+    'Stream': lambda v: isinstance(v, Stream),
     'Comparable': lambda v: type(v) in (int, float, str),
 }
+
+
+def com_targs(obj, *tipos):
+    """Classe<T>(...): guarda os argumentos de tipo (genéricos reificados)."""
+    tps = getattr(type(obj), '_tparams', ())
+    obj._targs = {t: (x if isinstance(x, DartType) else DartType(x)) for t, x in zip(tps, tipos)}
+    return obj
+
+
+def targ(obj, nome):
+    t = obj.__dict__.get('_targs', {}).get(nome)
+    return t if t is not None else DartType('dynamic')
+
+
+def elem_type(xs):
+    t = _nome_tipo(xs)
+    return DartType(t[t.index('<') + 1:-1] if '<' in t else 'dynamic')
 
 
 def is_(v, tipo, anulavel=False):
@@ -840,6 +871,14 @@ class DartIterator(DartObject):
         except StopIteration:
             self.current = None
             return False
+
+
+def sync_gen(fn):
+    """Função sync* : devolve um Iterable que reexecuta o corpo a cada iteração."""
+    def envoltorio(*a, **k):
+        return DartIterable(lambda: fn(*a, **k))
+    envoltorio.__name__ = fn.__name__
+    return envoltorio
 
 
 def const_list(itens):
@@ -1588,7 +1627,7 @@ class _Despachante:
     def _proprio(obj, nome):
         return isinstance(obj, DartObject) and not isinstance(obj, (DartIterable, DartSet)) \
             or (isinstance(obj, (DartIterable, DartSet)) and nome in type(obj).__dict__) \
-            or isinstance(obj, BaseException)
+            or isinstance(obj, (Future, Stream)) or isinstance(obj, BaseException)
 
     def _getter(self, nome, f):
         def g(obj):
@@ -1871,16 +1910,732 @@ class DObject(DartObject):
 
 
 # =============================================================================
+# Assincronia: Future, async/await, Completer, Timer, Stream
+#
+# O laço de eventos do asyncio faz o papel do event loop de Dart. Funções
+# async viram tarefas "ansiosas" (rodam até o primeiro await, como em Dart).
+# Microtarefas usam call_soon; eventos (Future(), Timer) passam por uma fila
+# própria, para que todas as microtarefas rodem antes do próximo evento.
+# =============================================================================
+
+_loop = None
+_eventos = collections.deque()
+_bomba_agendada = False
+
+
+def _laco():
+    global _loop
+    if _loop is None:
+        _loop = asyncio.new_event_loop()
+        _loop.set_task_factory(asyncio.eager_task_factory)
+        asyncio.set_event_loop(_loop)
+    return _loop
+
+
+def _bomba():
+    global _bomba_agendada
+    _bomba_agendada = False
+    if _eventos:
+        f = _eventos.popleft()
+        f()
+    if _eventos:
+        _agendar_bomba()
+
+
+def _agendar_bomba():
+    global _bomba_agendada
+    if not _bomba_agendada:
+        _bomba_agendada = True
+        _laco().call_later(0, _bomba)
+
+
+def _evento(f, atraso=0.0):
+    if atraso <= 0:
+        _eventos.append(f)
+        _agendar_bomba()
+    else:
+        _laco().call_later(atraso, lambda: (_eventos.append(f), _agendar_bomba()))
+
+
+def scheduleMicrotask(f):
+    _laco().call_soon(f)
+
+
+class Future(DartObject):
+    """Future de Dart sobre um asyncio.Future."""
+
+    def __init__(self, computacao=None, _fut=None):
+        self._fut = _fut if _fut is not None else _laco().create_future()
+        if computacao is not None:
+            def rodar():
+                _completar_com(self, computacao)
+            _evento(rodar)
+
+    def __await__(self):
+        return self._fut.__await__()
+
+    # ---- construtores nomeados ----
+    @staticmethod
+    def value(v=None):
+        f = Future()
+        if isinstance(v, Future):
+            _encadear(v, f)
+        else:
+            f._fut.set_result(v)
+        return f
+
+    @staticmethod
+    def error(e, st=None):
+        f = Future()
+        f._fut.set_exception(_excecao(e))
+        f._fut.add_done_callback(lambda x: x.exception())
+        return f
+
+    @staticmethod
+    def delayed(duracao, computacao=None):
+        f = Future()
+        segundos = duracao._segundos() if isinstance(duracao, Duration) else 0
+
+        def rodar():
+            if computacao is None:
+                f._fut.set_result(None)
+            else:
+                _completar_com(f, computacao)
+        _evento(rodar, segundos)
+        return f
+
+    @staticmethod
+    def microtask(computacao):
+        f = Future()
+        scheduleMicrotask(lambda: _completar_com(f, computacao))
+        return f
+
+    @staticmethod
+    def sync(computacao):
+        f = Future()
+        _completar_com(f, computacao)
+        return f
+
+    @staticmethod
+    def wait(futuros, eagerError=False):
+        lista = [_como_future(x) for x in futuros]
+
+        async def esperar():
+            return [await x for x in lista]
+        return Future._de_coro(esperar())
+
+    @staticmethod
+    def _de_coro(coro):
+        tarefa = _laco().create_task(coro)
+        f = Future(_fut=tarefa)
+        tarefa.add_done_callback(lambda t: t.cancelled() or t.exception())
+        return f
+
+    # ---- encadeamento ----
+    def then(self, onValue, onError=None):
+        async def cont():
+            try:
+                v = await self._fut
+            except BaseException as e:
+                if onError is None:
+                    raise
+                r = _chamar_erro(onError, e)
+            else:
+                r = onValue(v)
+            if isinstance(r, (Future, asyncio.Future)):
+                r = await r
+            return r
+        return Future._de_coro(cont())
+
+    def catchError(self, onError, test=None):
+        async def cont():
+            try:
+                return await self._fut
+            except BaseException as e:
+                if test is not None and not test(dart_exc(e)):
+                    raise
+                r = _chamar_erro(onError, e)
+                if isinstance(r, (Future, asyncio.Future)):
+                    r = await r
+                return r
+        return Future._de_coro(cont())
+
+    def whenComplete(self, acao):
+        async def cont():
+            try:
+                return await self._fut
+            finally:
+                r = acao()
+                if isinstance(r, (Future, asyncio.Future)):
+                    await r
+        return Future._de_coro(cont())
+
+    def timeout(self, duracao, onTimeout=None):
+        async def cont():
+            try:
+                return await asyncio.wait_for(asyncio.shield(self._fut), duracao._segundos())
+            except asyncio.TimeoutError:
+                if onTimeout is not None:
+                    return onTimeout()
+                raise TimeoutException('Future not completed', duracao)
+        return Future._de_coro(cont())
+
+    def toString(self):
+        return "Instance of 'Future<dynamic>'"
+
+
+def _excecao(e):
+    return e if isinstance(e, BaseException) else DartThrown(e)
+
+
+def _chamar_erro(onError, e):
+    v = dart_exc(e)
+    try:
+        return onError(v, StackTrace(e))
+    except TypeError:
+        return onError(v)
+
+
+def _completar_com(f, computacao):
+    try:
+        r = computacao()
+    except BaseException as e:
+        f._fut.set_exception(e)
+        return
+    if isinstance(r, (Future, asyncio.Future)):
+        _encadear(r, f)
+    else:
+        f._fut.set_result(r)
+
+
+def _encadear(origem, destino):
+    fo = origem._fut if isinstance(origem, Future) else origem
+
+    def pronto(x):
+        if destino._fut.done():
+            return
+        if x.exception() is not None:
+            destino._fut.set_exception(x.exception())
+        else:
+            destino._fut.set_result(x.result())
+    fo.add_done_callback(pronto)
+
+
+def _como_future(x):
+    if isinstance(x, Future):
+        return x
+    if asyncio.iscoroutine(x):
+        return Future._de_coro(x)
+    return Future.value(x)
+
+
+def aw(x):
+    """await x: em Dart, pode-se esperar qualquer valor (FutureOr)."""
+    if isinstance(x, (Future, asyncio.Future)) or hasattr(x, '__await__'):
+        return x
+    return Future.value(x)
+
+
+def dart_async(fn):
+    """Função async: devolve um Future e começa a rodar imediatamente."""
+    async def executar(*a, **k):
+        r = await fn(*a, **k)
+        if isinstance(r, Future):      # return de um Future: Dart espera por ele
+            r = await r
+        return r
+
+    def envoltorio(*a, **k):
+        return Future._de_coro(executar(*a, **k))
+    envoltorio.__name__ = fn.__name__
+    return envoltorio
+
+
+class Completer(DartObject):
+    def __init__(self):
+        self.future = Future()
+
+    @property
+    def isCompleted(self):
+        return self.future._fut.done()
+
+    def complete(self, valor=None):
+        if self.isCompleted:
+            raise StateError('Future already completed')
+        if isinstance(valor, Future):
+            _encadear(valor, self.future)
+        else:
+            self.future._fut.set_result(valor)
+
+    def completeError(self, erro, st=None):
+        if self.isCompleted:
+            raise StateError('Future already completed')
+        self.future._fut.set_exception(_excecao(erro))
+
+
+class Timer(DartObject):
+    def __init__(self, duracao, callback, _periodico=False):
+        self._ativo = True
+        self._callback = callback
+        self._periodico = _periodico
+        self._duracao = duracao._segundos()
+        self.tick = 0
+        self._agendar()
+
+    def _agendar(self):
+        def disparar():
+            if not self._ativo:
+                return
+            self.tick += 1
+            if self._periodico:
+                self._callback(self)
+                if self._ativo:
+                    self._agendar()
+            else:
+                self._ativo = False
+                self._callback()
+        _evento(disparar, self._duracao)
+
+    @staticmethod
+    def periodic(duracao, callback):
+        return Timer(duracao, callback, True)
+
+    @staticmethod
+    def run(callback):
+        return Timer(Duration.zero, callback)
+
+    def cancel(self):
+        self._ativo = False
+
+    @property
+    def isActive(self):
+        return self._ativo
+
+
+# ---------------- Stream ----------------
+
+class StreamSubscription(DartObject):
+    def __init__(self, stream, onData, onError, onDone, cancelOnError):
+        self._stream = stream
+        self._onData, self._onError, self._onDone = onData, onError, onDone
+        self._pausado = 0
+        self._cancelado = False
+        self._pendentes = collections.deque()
+
+    def pause(self, resumeSignal=None):
+        self._pausado += 1
+        if resumeSignal is not None:
+            resumeSignal.then(lambda _: self.resume())
+
+    def resume(self):
+        if self._pausado:
+            self._pausado -= 1
+        if not self._pausado:
+            while self._pendentes and not self._pausado and not self._cancelado:
+                self._entregar(*self._pendentes.popleft())
+
+    @property
+    def isPaused(self):
+        return self._pausado > 0
+
+    def cancel(self):
+        self._cancelado = True
+        self._stream._remover(self)
+        return Future.value(None)
+
+    def onData(self, f):
+        self._onData = f
+
+    def _receber(self, tipo, valor=None):
+        if self._cancelado:
+            return
+        if self._pausado:
+            self._pendentes.append((tipo, valor))
+        else:
+            self._entregar(tipo, valor)
+
+    def _entregar(self, tipo, valor):
+        if tipo == 'dado':
+            if self._onData:
+                self._onData(valor)
+        elif tipo == 'erro':
+            if self._onError:
+                _chamar_erro(self._onError, valor)
+        elif tipo == 'fim':
+            if self._onDone:
+                self._onDone()
+
+    def asFuture(self, valor=None):
+        c = Completer()
+        antigo = self._onDone
+        self._onDone = lambda: (antigo and antigo(), c.complete(valor))
+        return c.future
+
+
+class Stream(DartObject):
+    """Stream de Dart (single-subscription ou broadcast)."""
+
+    def __init__(self, fonte=None, broadcast=False):
+        self._fonte = fonte                      # gerador assíncrono, se houver
+        self._assinantes = []
+        self.isBroadcast = broadcast
+        self._escutado = False
+
+    def listen(self, onData=None, onError=None, onDone=None, cancelOnError=False):
+        if self._escutado and not self.isBroadcast:
+            raise StateError('Stream has already been listened to.')
+        self._escutado = True
+        s = StreamSubscription(self, onData, onError, onDone, cancelOnError)
+        self._assinantes.append(s)
+        ctrl = getattr(self, '_controller', None)
+        if ctrl is not None:
+            for tipo, valor in ctrl._buffer:
+                scheduleMicrotask(lambda t=tipo, v=valor: s._receber(t, v))
+            ctrl._buffer = []
+            if ctrl.onListen:
+                ctrl.onListen()
+        if self._fonte is not None:
+            async def bombear():
+                try:
+                    async for x in self._fonte:
+                        while s._pausado and not s._cancelado:
+                            await asyncio.sleep(0.001)
+                        if s._cancelado:
+                            return
+                        s._receber('dado', x)
+                except BaseException as e:
+                    s._receber('erro', e)
+                s._receber('fim')
+            Future._de_coro(bombear())
+        return s
+
+    def _remover(self, s):
+        if s in self._assinantes:
+            self._assinantes.remove(s)
+
+    def __aiter__(self):
+        if self._fonte is not None and not self._assinantes:
+            self._escutado = True
+            return self._fonte.__aiter__()
+        fila = asyncio.Queue()
+        self.listen(lambda v: fila.put_nowait(('dado', v)), onError=lambda e: fila.put_nowait(('erro', e)),
+                    onDone=lambda: fila.put_nowait(('fim', None)))
+
+        async def gen():
+            while True:
+                tipo, v = await fila.get()
+                if tipo == 'fim':
+                    return
+                if tipo == 'erro':
+                    raise _excecao(v)
+                yield v
+        return gen().__aiter__()
+
+    # ---- transformações ----
+    def map(self, f):
+        origem = self
+
+        async def g():
+            async for x in origem:
+                yield f(x)
+        return Stream(g(), self.isBroadcast)
+
+    def where(self, f):
+        origem = self
+
+        async def g():
+            async for x in origem:
+                if f(x):
+                    yield x
+        return Stream(g(), self.isBroadcast)
+
+    def take(self, n):
+        origem = self
+
+        async def g():
+            if n <= 0:
+                return
+            i = 0
+            async for x in origem:
+                yield x
+                i += 1
+                if i >= n:
+                    return
+        return Stream(g(), self.isBroadcast)
+
+    def asBroadcastStream(self):
+        return Stream(self._fonte, True)
+
+    @property
+    def first(self):
+        async def f():
+            async for x in self:
+                return x
+            raise StateError('No element')
+        return Future._de_coro(f())
+
+    def toList(self):
+        async def f():
+            return [x async for x in self]
+        return Future._de_coro(f())
+
+    def forEach(self, acao):
+        async def f():
+            async for x in self:
+                acao(x)
+        return Future._de_coro(f())
+
+    @staticmethod
+    def fromIterable(xs):
+        async def g():
+            for x in xs:
+                yield x
+        return Stream(g())
+
+    @staticmethod
+    def value(v):
+        return Stream.fromIterable([v])
+
+    @staticmethod
+    def periodic(duracao, computacao=None):
+        async def g():
+            i = 0
+            while True:
+                await asyncio.sleep(duracao._segundos())
+                yield computacao(i) if computacao else None
+                i += 1
+        return Stream(g())
+
+
+class StreamController(DartObject):
+    def __init__(self, onListen=None, onCancel=None, sync=False, _broadcast=False):
+        self._stream = Stream(broadcast=_broadcast)
+        self._stream._controller = self
+        self._fechado = False
+        self._buffer = []
+        self.onListen, self.onCancel = onListen, onCancel
+
+    @staticmethod
+    def broadcast(onListen=None, onCancel=None, sync=False):
+        return StreamController(onListen, onCancel, sync, True)
+
+    @property
+    def stream(self):
+        return self._stream
+
+    @property
+    def hasListener(self):
+        return bool(self._stream._assinantes)
+
+    @property
+    def isClosed(self):
+        return self._fechado
+
+    def _enviar(self, tipo, valor=None):
+        if not self._stream._assinantes and not self._stream.isBroadcast:
+            self._buffer.append((tipo, valor))      # single-subscription guarda até o listen
+            return
+        for s in list(self._stream._assinantes):
+            scheduleMicrotask(lambda s=s: s._receber(tipo, valor))
+
+    def add(self, valor):
+        if self._fechado:
+            raise StateError('Cannot add event after closing')
+        self._enviar('dado', valor)
+
+    def addError(self, erro, st=None):
+        self._enviar('erro', erro)
+
+    def close(self):
+        if not self._fechado:
+            self._fechado = True
+            self._enviar('fim')
+        return Future.value(None)
+
+    @property
+    def sink(self):
+        return self
+
+
+def async_gen(fn):
+    """Função async* : devolve um Stream."""
+    def envoltorio(*a, **k):
+        return Stream(fn(*a, **k))
+    envoltorio.__name__ = fn.__name__
+    return envoltorio
+
+
+def stream_iter(s):
+    """Objeto de 'await for': aceita Stream ou gerador assíncrono."""
+    return s
+
+
+# ---------------- Isolates (aproximação com processos) ----------------
+#
+# Cada isolate vira um processo (fork): a memória não é compartilhada, como
+# em Dart. Mensagens entre portas são copiadas (pickle) por filas.
+
+_gerente = None
+_FIM_PORTA = '__dart_rt_fim_da_porta__'
+
+
+def _fila():
+    global _gerente
+    if _gerente is None:
+        import multiprocessing as mp
+        _gerente = mp.get_context('fork').Manager()
+    return _gerente.Queue()
+
+
+class SendPort(DartObject):
+    def __init__(self, fila):
+        self._fila = fila
+
+    def send(self, msg):
+        self._fila.put(msg)
+
+
+class ReceivePort(Stream):
+    def __init__(self):
+        self._q = _fila()
+        self._aberta = True
+        _portas_abertas.append(self)
+
+        async def fonte():
+            import queue as _queue
+            while True:
+                try:
+                    msg = self._q.get_nowait()
+                except _queue.Empty:
+                    await asyncio.sleep(0.002)
+                    continue
+                if isinstance(msg, str) and msg == _FIM_PORTA:
+                    return
+                yield msg
+        Stream.__init__(self, fonte())
+
+    @property
+    def sendPort(self):
+        return SendPort(self._q)
+
+    def close(self):
+        if self._aberta:
+            self._aberta = False
+            self._q.put(_FIM_PORTA)
+            if self in _portas_abertas:
+                _portas_abertas.remove(self)
+
+
+_portas_abertas = []
+
+
+class StreamIterator(DartObject):
+    def __init__(self, stream):
+        self._it = stream.__aiter__()
+        self.current = None
+
+    async def _mover(self):
+        try:
+            self.current = await self._it.__anext__()
+            return True
+        except StopAsyncIteration:
+            self.current = None
+            return False
+
+    def moveNext(self):
+        return Future._de_coro(self._mover())
+
+    def cancel(self):
+        return Future.value(None)
+
+class Isolate(DartObject):
+    @staticmethod
+    def spawn(entrada, mensagem, onExit=None, onError=None, paused=False, errorsAreFatal=True):
+        """Isolate.spawn: roda entrada(mensagem) em outro processo."""
+        import multiprocessing as mp
+        ctx = mp.get_context('fork')
+
+        def alvo():
+            global _loop, _eventos, _bomba_agendada
+            _loop, _eventos, _bomba_agendada = None, collections.deque(), False
+            _portas_abertas.clear()
+
+            def principal():
+                entrada(mensagem)
+            run_main(principal)
+            if onExit is not None:
+                onExit.send(None)
+
+        p = ctx.Process(target=alvo)
+        p.start()
+        return Future.value(Isolate())
+
+    @staticmethod
+    def run(computacao):
+        """Isolate.run: roda a função em outro processo, com memória separada."""
+        import multiprocessing as mp
+        ctx = mp.get_context('fork')
+        pai, filho = ctx.Pipe(False)
+
+        def alvo():
+            try:
+                r = computacao()
+                if isinstance(r, Future):
+                    r = asyncio.new_event_loop().run_until_complete(r._fut)
+                filho.send(('ok', r))
+            except BaseException as e:
+                filho.send(('erro', e))
+
+        p = ctx.Process(target=alvo)
+        p.start()
+
+        async def esperar():
+            while not pai.poll():
+                await asyncio.sleep(0.002)
+            tipo, valor = pai.recv()
+            p.join()
+            if tipo == 'erro':
+                raise valor
+            return valor
+        return Future._de_coro(esperar())
+
+
+# =============================================================================
 # Execução do main
 # =============================================================================
 
 
 def run_main(main, *args):
-    """Roda main() e mostra exceções não tratadas como o Dart."""
+    """Roda main() dentro do laço de eventos e espera os eventos pendentes."""
+    loop = _laco()
+
+    async def principal():
+        r = main(*args)
+        if isinstance(r, Future) or asyncio.isfuture(r) or asyncio.iscoroutine(r):
+            await r
+        # o programa Dart só termina quando não há mais eventos pendentes
+        while True:
+            pendentes = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task() and not t.done()]
+            if pendentes:
+                await asyncio.wait(pendentes, timeout=0.05)
+                continue
+            if _eventos or _tem_timers(loop) or any(p._assinantes for p in _portas_abertas):
+                await asyncio.sleep(0.005)
+                continue
+            break
+
     try:
-        main(*args)
-    except Exception as e:
+        loop.run_until_complete(principal())
+    except BaseException as e:
+        if isinstance(e, KeyboardInterrupt):
+            raise
         sys.stdout.flush()
+        import os
+        if os.environ.get('DART_RT_DEBUG'):
+            traceback.print_exc()
         _print('Unhandled exception:', file=sys.stderr)
         _print(_texto_excecao(e), file=sys.stderr)
         sys.exit(255)
+
+
+def _tem_timers(loop):
+    return any(not h.cancelled() for h in getattr(loop, '_scheduled', []))

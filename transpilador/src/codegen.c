@@ -8,7 +8,7 @@
  *   1. utilitários (texto, nomes)
  *   2. tabelas: escopos, variáveis, classes e seus membros
  *   3. expressões      (expr)
- *   4. padrões: por enquanto, só constantes em case
+ *   4. padrões Dart 3  (padrao_cond / padrao_atribuir)
  *   5. comandos        (comando)
  *   6. funções, classes e enums
  *   7. programa
@@ -514,7 +514,28 @@ static Ex id_py(const char *nome) {
 /* Parâmetro de tipo usado como valor (genéricos reificados de Dart):
    na função, vem do tipo do argumento; na classe, de self._targs. */
 static char *tparam_expr(const char *nome) {
-    (void)nome;
+    for (Func *f = fn; f; f = f->pai) {
+        for (int i = 0; f->tparams && i < f->tparams->n; i++)
+            if (igual(f->tparams->c[i]->s, nome)) {
+                for (int j = 0; f->params && j < f->params->n; j++) {
+                    Node *p = f->params->c[j];
+                    if (p->c[0] && p->c[0]->k == N_TYPE && igual(p->c[0]->s, nome) && !p->c[0]->n) {
+                        Var *v = achar_var(p->s);
+                        return fmt("runtimeType(%s)", v ? v->py : nome_py(p->s));
+                    }
+                    if (p->c[0] && p->c[0]->k == N_TYPE && p->c[0]->n == 1 && p->c[0]->c[0]->k == N_TYPE &&
+                        igual(p->c[0]->c[0]->s, nome)) {
+                        Var *v = achar_var(p->s);
+                        return fmt("elem_type(%s)", v ? v->py : nome_py(p->s));
+                    }
+                }
+                return strdup("DartType('dynamic')");
+            }
+        if (f->classe && f->classe->tparams)
+            for (int i = 0; i < f->classe->tparams->n; i++)
+                if (igual(f->classe->tparams->c[i]->s, nome))
+                    return f->estatico ? strdup("DartType('dynamic')") : fmt("targ(self, '%s')", nome);
+    }
     return NULL;
 }
 
@@ -561,9 +582,27 @@ static Ex membro_py(Node *obj, const char *m, int null_aware) {
     return ex(r, PR_POS);
 }
 
+static char *nomes_tipos(Node *tipos) {
+    SB sb = {0};
+    sb_add(&sb, "");
+    for (int i = 0; tipos && i < tipos->n; i++) {
+        Node *t = tipos->c[i];
+        if (i) sb_add(&sb, ", ");
+        char *tp = t->k == N_TYPE ? tparam_expr(t->s) : NULL;
+        sb_add(&sb, tp ? tp : fmt("'%s'", t->k == N_TYPE ? t->s : t->k == N_RTYPE ? "Record" : "Function"));
+    }
+    return sb.b;
+}
 
 static Ex chamada_py(Node *n) {
     Node *f = n->c[0], *args = n->c[1];
+    if (f->k == N_TYPEINST && f->c[0]->k == N_ID) {
+        Classe *c = classe_de(f->c[0]);
+        if (c && c->tparams && !em_const) {
+            Node *call = mk2(N_CALL, NULL, f->c[0], args);
+            return ex(fmt("com_targs(%s, %s)", e_s(call), nomes_tipos(f->c[1])), PR_POS);
+        }
+    }
     while (f->k == N_TYPEINST) f = f->c[0];             /* primeiro<int>(...) */
     char *a = args_py(args);
 
@@ -933,6 +972,39 @@ static Ex incremento_expr(Node *n, int pos) {
     return ex(NULL, 0);
 }
 
+/* ---------- switch como expressão ---------- */
+
+static Ex switch_expr_py(Node *n) {
+    char *s = temp("s");
+    SB sb = {0};
+    sb_add(&sb, "");
+    int primeiro = 1, fechou = 0;
+    abre_escopo();
+    for (int i = 1; i < n->n; i++) {
+        Node *arm = n->c[i];
+        char *cond;
+        if (primeiro) {
+            char *sub = fmt("(%s := %s)", s, par(expr(n->c[0]), PR_TERN));
+            char *c = padrao_cond(arm->c[0], s, 0);
+            cond = c ? fmt("(%s or True) and %s", sub, par(ex(c, PR_AND), PR_AND)) : fmt("(%s or True)", sub);
+        } else cond = padrao_cond(arm->c[0], s, 0);
+        if (arm->c[1]) {
+            char *g = par(expr(arm->c[1]), PR_AND);
+            cond = cond ? fmt("%s and %s", par(ex(cond, PR_AND), PR_AND), g) : g;
+        }
+        char *v = par(expr(arm->c[2]), PR_OR);
+        if (!cond) {       /* curinga: último braço */
+            sb_add(&sb, v);
+            fechou = 1;
+            break;
+        }
+        sb_add(&sb, fmt("%s if %s else ", v, par(ex(cond, PR_OR), PR_OR)));
+        primeiro = 0;
+    }
+    if (!fechou) sb_add(&sb, fmt("no_match(%s)", s));
+    fecha_escopo();
+    return ex(fmt("(%s)", sb.b), PR_ATOMO);
+}
 
 /* ---------- expressão ---------- */
 
@@ -1036,7 +1108,16 @@ static Ex expr(Node *n) {
     }
     case N_UNOP: {
         if (igual(n->s, "!")) return ex(fmt("not %s", par(expr(n->c[0]), PR_COMP + 1)), PR_NOT);
-        if (igual(n->s, "await")) erro(n, "await ainda não é suportado");
+        if (igual(n->s, "await")) {
+            Node *a = n->c[0];
+            Node *f = a->k == N_CALL ? a->c[0] : NULL;
+            int direto = f && ((f->k == N_ID && tem(&funcoes_async, f->s)) ||
+                               (f->k == N_MEMBER && (tem(&funcoes_async, f->s) ||
+                                (f->c[0]->k == N_ID && (igual(f->c[0]->s, "Future") || igual(f->c[0]->s, "Isolate"))))));
+            if (a->k == N_CALL && a->c[0]->k == N_ID && igual(a->c[0]->s, "Future")) direto = 1;
+            if (direto) return ex(fmt("await %s", par(expr(a), PR_POS)), PR_AWAIT);
+            return ex(fmt("await aw(%s)", par(expr(a), PR_TERN)), PR_AWAIT);
+        }
         if (igual(n->s, "-") && n->c[0]->k == N_INT) return ex(fmt("-%s", n->c[0]->s), PR_UNARIO);
         return ex(fmt("%s%s", n->s, par(expr(n->c[0]), PR_UNARIO)), PR_UNARIO);
     }
@@ -1064,6 +1145,7 @@ static Ex expr(Node *n) {
     case N_NOTNULL: return ex(fmt("nn(%s)", par(expr(n->c[0]), PR_TERN)), PR_POS);
     case N_CASCADE: return cascata_py(n);
     case N_THROW: return ex(fmt("raise_(%s)", par(expr(n->c[0]), PR_TERN)), PR_POS);
+    case N_SWITCHE: return switch_expr_py(n);
     default:
         erro(n, fmt("expressão não suportada (%s)", nome_kind(n->k)));
     }
@@ -1099,12 +1181,17 @@ static char *campo_nome(Node *f) {
 }
 
 static char *padrao_cond(Node *p, const char *subj, int decl) {
-    (void)decl;
     switch (p->k) {
     case P_WILD: return NULL;
     case P_IDENT:
         if (igual(p->s, "_")) return NULL;
+        if (decl) return liga(p->s, NULL, subj);
         return fmt("eq(%s, %s)", subj, id_py(p->s).s);
+    case P_VAR: {
+        char *t = p->c[0] ? fmt("is_(%s, %s)", subj, tipo_para_is(p->c[0])) : NULL;
+        if (igual(p->s, "_")) return t;
+        return e_and(t, liga(p->s, p->c[0], subj));
+    }
     case P_CONST: {
         Node *c = p->c[0];
         if (c->k == N_NULL) return fmt("%s is None", subj);
@@ -1114,20 +1201,138 @@ static char *padrao_cond(Node *p, const char *subj, int decl) {
         }
         return fmt("eq(%s, %s)", subj, e_s(c));
     }
+    case P_REL: {
+        const char *op = p->s;
+        return fmt("%s %s %s", subj, op, par(expr(p->c[0]), PR_COMP + 1));
+    }
     case P_OR: {
         char *a = padrao_cond(p->c[0], subj, decl), *b = padrao_cond(p->c[1], subj, decl);
         if (!a || !b) return NULL;
         return fmt("(%s or %s)", a, b);
     }
+    case P_AND:
+        return e_and(padrao_cond(p->c[0], subj, decl), padrao_cond(p->c[1], subj, decl));
+    case P_CAST:
+    case P_NULLASSERT:
+        return padrao_cond(p->c[0], subj, decl);
+    case P_NULLCHECK:
+        return e_and(fmt("%s is not None", subj), padrao_cond(p->c[0], subj, decl));
+    case P_RECORD: {
+        int npos = 0;
+        SB nomes = {0};
+        sb_add(&nomes, "");
+        for (int i = 0; i < p->n; i++) {
+            char *cn = p->c[i]->s ? campo_nome(p->c[i]) : NULL;
+            if (!p->c[i]->s) npos++;
+            else { if (nomes.n) sb_add(&nomes, ", "); sb_add(&nomes, fmt("'%s'", cn)); }
+        }
+        char *c = fmt("rec_shape(%s, %d%s%s%s)", subj, npos, nomes.n ? ", (" : "", nomes.b,
+                      nomes.n ? (strchr(nomes.b, ',') ? ")" : ",)") : "");
+        int ip = 0;
+        for (int i = 0; i < p->n; i++) {
+            Node *f = p->c[i];
+            char *sub = f->s ? fmt("%s.%s", subj, nome_py(campo_nome(f))) : fmt("%s[%d]", subj, ip++);
+            c = e_and(c, padrao_cond(f->c[0], sub, decl));
+        }
+        return c;
+    }
+    case P_OBJECT: {
+        Classe *cl = achar_classe(p->s);
+        char *tipo = cl ? strdup(cl->nome) : tipo_para_is(mk(N_TYPE, p->s));
+        if (igual(p->s, "MapEntry")) tipo = strdup("MapEntry");
+        char *c = fmt("is_(%s, %s)", subj, tipo);
+        for (int i = 0; i < p->n; i++) {
+            Node *f = p->c[i];
+            char *cn = campo_nome(f);
+            char *sub = na_lista(core_getters, cn) ? fmt("dc.%s(%s)", cn, subj) : fmt("%s.%s", subj, nome_py(cn));
+            c = e_and(c, padrao_cond(f->c[0], sub, decl));
+        }
+        return c;
+    }
+    case P_LIST: {
+        int n = p->n, rest = -1;
+        for (int i = 0; i < n; i++) if (p->c[i]->k == P_REST) rest = i;
+        char *c = rest < 0 ? fmt("is_(%s, 'List') and len(%s) == %d", subj, subj, n)
+                           : fmt("is_(%s, 'List') and len(%s) >= %d", subj, subj, n - 1);
+        for (int i = 0; i < n; i++) {
+            Node *e = p->c[i];
+            if (e->k == P_REST) {
+                if (e->n) c = e_and(c, padrao_cond(e->c[0], fmt("%s[%d:len(%s) - %d]", subj, i, subj, n - 1 - i), decl));
+                continue;
+            }
+            char *sub = (rest >= 0 && i > rest) ? fmt("%s[%d]", subj, i - n) : fmt("%s[%d]", subj, i);
+            c = e_and(c, padrao_cond(e, sub, decl));
+        }
+        return c;
+    }
+    case P_MAP: {
+        char *c = fmt("is_(%s, 'Map')", subj);
+        for (int i = 0; i < p->n; i++) {
+            Node *e = p->c[i];
+            char *k = e_s(e->c[0]);
+            c = e_and(c, fmt("%s in %s", k, subj));
+            c = e_and(c, padrao_cond(e->c[1], fmt("%s[%s]", subj, k), decl));
+        }
+        return c;
+    }
     default:
-        erro(p, "padrões de Dart 3 ainda não são suportados (só constantes em case)");
+        erro(p, fmt("padrão não suportado (%s)", nome_kind(p->k)));
     }
     return NULL;
 }
 
 static void padrao_atribuir(Node *p, const char *subj, int ind) {
-    (void)subj; (void)ind;
-    erro(p, "desestruturação com padrões ainda não é suportada");
+    switch (p->k) {
+    case P_WILD: return;
+    case P_IDENT: case P_VAR:
+        if (igual(p->s, "_")) return;
+        linha(ind, "%s = %s", declarar(p->s, p->k == P_VAR ? p->c[0] : NULL, V_LOCAL, 1)->py, subj);
+        return;
+    case P_CAST: case P_NULLASSERT: case P_NULLCHECK:
+        padrao_atribuir(p->c[0], subj, ind);
+        return;
+    case P_RECORD: {
+        int ip = 0;
+        /* (a, b) = expr com só variáveis simples: desempacota direto */
+        int simples = 1;
+        for (int i = 0; i < p->n; i++)
+            if (p->c[i]->s || !(p->c[i]->c[0]->k == P_VAR || p->c[i]->c[0]->k == P_IDENT)) simples = 0;
+        if (simples && p->n > 1) {
+            SB sb = {0};
+            sb_add(&sb, "");
+            for (int i = 0; i < p->n; i++) {
+                Node *v = p->c[i]->c[0];
+                if (i) sb_add(&sb, ", ");
+                sb_add(&sb, igual(v->s, "_") ? "_" : declarar(v->s, v->k == P_VAR ? v->c[0] : NULL, V_LOCAL, 1)->py);
+            }
+            linha(ind, "%s = %s", sb.b, subj);
+            return;
+        }
+        for (int i = 0; i < p->n; i++) {
+            Node *f = p->c[i];
+            char *sub = f->s ? fmt("%s.%s", subj, nome_py(campo_nome(f))) : fmt("%s[%d]", subj, ip++);
+            padrao_atribuir(f->c[0], sub, ind);
+        }
+        return;
+    }
+    case P_OBJECT:
+        for (int i = 0; i < p->n; i++) {
+            Node *f = p->c[i];
+            char *cn = campo_nome(f);
+            char *sub = na_lista(core_getters, cn) ? fmt("dc.%s(%s)", cn, subj) : fmt("%s.%s", subj, nome_py(cn));
+            padrao_atribuir(f->c[0], sub, ind);
+        }
+        return;
+    case P_LIST:
+        for (int i = 0; i < p->n; i++) padrao_atribuir(p->c[i], fmt("%s[%d]", subj, i), ind);
+        return;
+    case P_MAP:
+        for (int i = 0; i < p->n; i++)
+            padrao_atribuir(p->c[i]->c[1], fmt("%s[%s]", subj, e_s(p->c[i]->c[0])), ind);
+        return;
+    default:
+        erro(p, "padrão não suportado em declaração");
+    }
 }
 
 /* ============================================================
@@ -1155,6 +1360,11 @@ static void declaracao(Node *d, int ind, int modulo) {
     int salvo = em_const;
     if (d->flag & D_CONST) em_const = 1;
     char *val = init ? valor_para(tipo, init) : strdup("None");
+    if (init && tipo && tipo->k == N_TYPE && tipo->n && init->k == N_CALL && init->c[0]->k == N_ID) {
+        Classe *c = classe_de(init->c[0]);
+        if (c && c->tparams && igual(c->nome, tipo->s) && !em_const)
+            val = fmt("com_targs(%s, %s)", val, nomes_tipos(tipo));
+    }
     em_const = salvo;
     Var *v = declarar(d->s, tipo, V_LOCAL, !modulo);
     if (modulo) poe(&modulo_fn.nomes_py, v->py);
@@ -1397,7 +1607,6 @@ static void comando_forin(Node *n, int ind) {
     Node *var = n->c[0];
     char *it = e_s(n->c[1]);
     int await_for = n->flag;
-    if (await_for) erro(n, "await for ainda não é suportado");
     abre_escopo();
     Laco *l;
     char *rot = rotulo_pendente; rotulo_pendente = NULL;
@@ -1416,8 +1625,16 @@ static void comando_forin(Node *n, int ind) {
         l->rotulo = rot; l->flag_break = flag;
         corpo_bloco(n->c[2], ind + 1);
     } else {
-        erro(var, "for-in com padrão ainda não é suportado");
-        l = NULL;
+        char *t = temp("e");
+        linha(ind, "%sfor %s in %s:", await_for ? "async " : "", t, it);
+        l = novo_laco();
+        l->rotulo = rot; l->flag_break = flag;
+        abre_escopo();
+        int antes_n = 0; (void)antes_n;
+        padrao_atribuir(var, t, ind + 1);
+        for (Var *v = esc->vars; v; v = v->prox) poe(&l->vars_laco, v->dart);
+        corpo_bloco(n->c[2], ind + 1);
+        fecha_escopo();
     }
     fn->n_lacos--;
     fecha_escopo();
@@ -1510,6 +1727,37 @@ static void comando(Node *n, int ind) {
     case N_EMPTY: break;
     case N_BLOCK: corpo_bloco(n, ind); break;
     case N_DECLS: for (int i = 0; i < n->n; i++) declaracao(n->c[i], ind, 0); break;
+    case N_PATDECL: {
+        Node *p = n->c[0], *v = n->c[1];
+        if (p->k == P_RECORD && v->k == N_RECORD && v->n == p->n) {
+            int ok = 1;
+            for (int i = 0; i < p->n; i++) if (p->c[i]->s || v->c[i]->k == N_NAMEDARG) ok = 0;
+            if (ok) {
+                SB vs = {0};
+                sb_add(&vs, "");
+                for (int i = 0; i < v->n; i++) { if (i) sb_add(&vs, ", "); sb_add(&vs, par(expr(v->c[i]), PR_TERN)); }
+                SB ns = {0};
+                sb_add(&ns, "");
+                for (int i = 0; i < p->n; i++) {
+                    Node *pv = p->c[i]->c[0];
+                    if (i) sb_add(&ns, ", ");
+                    sb_add(&ns, (pv->k == P_VAR || pv->k == P_IDENT) && !igual(pv->s, "_")
+                                ? declarar(pv->s, pv->k == P_VAR ? pv->c[0] : NULL, V_LOCAL, 1)->py : "_");
+                }
+                linha(ind, "%s = %s", ns.b, vs.b);
+                break;
+            }
+        }
+        char *val = e_s(v);
+        int simples = p->k == P_RECORD;
+        for (int i = 0; simples && i < p->n; i++)
+            if (p->c[i]->s || !(p->c[i]->c[0]->k == P_VAR || p->c[i]->c[0]->k == P_IDENT)) simples = 0;
+        if (simples && p->n > 1) { padrao_atribuir(p, val, ind); break; }
+        char *t = temp("d");
+        linha(ind, "%s = %s", t, val);
+        padrao_atribuir(p, t, ind);
+        break;
+    }
     case N_EXPRSTMT: expr_cmd(n->c[0], ind); break;
     case N_FUNC: {
         Var *v = declarar(n->s, NULL, V_FUNC, 1);
@@ -1538,6 +1786,19 @@ static void comando(Node *n, int ind) {
         }
         if (s) { linha(ind, "else:"); corpo_bloco(s, ind + 1); }
     fim_if:
+        break;
+    }
+    case N_IFCASE: {
+        char *s = temp("s");
+        abre_escopo();
+        char *c = padrao_cond(n->c[1], s, 0);
+        char *sub = fmt("(%s := %s)", s, par(expr(n->c[0]), PR_TERN));
+        c = c ? fmt("(%s or True) and %s", sub, c) : fmt("(%s or True)", sub);
+        if (n->c[2]) c = fmt("%s and %s", c, par(expr(n->c[2]), PR_AND));
+        linha(ind, "if %s:", c);
+        corpo_bloco(n->c[3], ind + 1);
+        fecha_escopo();
+        if (n->c[4]) { linha(ind, "else:"); corpo_bloco(n->c[4], ind + 1); }
         break;
     }
     case N_WHILE: {
@@ -1607,6 +1868,14 @@ static void comando(Node *n, int ind) {
         break;
     case N_TRY: comando_try(n, ind); break;
     case N_RETHROW: linha(ind, "raise"); break;
+    case N_YIELD:
+        if (!n->flag) linha(ind, "yield %s", e_s(n->c[0]));
+        else if (fn->eh_async_gen) {
+            char *t = temp("y");
+            linha(ind, "async for %s in %s:", t, e_s(n->c[0]));
+            linha(ind + 1, "yield %s", t);
+        } else linha(ind, "yield from %s", e_s(n->c[0]));
+        break;
     case N_ASSERT: linha(ind, "assert_(%s)", args_py(n->c[0])); break;
     default:
         erro(n, fmt("comando não suportado (%s)", nome_kind(n->k)));
@@ -1686,8 +1955,6 @@ static void gerar_funcao(Node *f, int ind, Classe *classe, const char *nome_forc
     Node *ret = f->c[0], *ps = f->c[2], *body = f->c[3];
     int metodo = classe && !(f->flag & F_STATIC);
 
-    if (f->flag & (F_ASYNC | F_ASYNC_STAR | F_SYNC_STAR))
-        erro(f, "async/await e geradores (sync*/async*) ainda não são suportados");
     Func *novo = calloc(1, sizeof(Func));
     novo->pai = fn;
     novo->classe = classe;
@@ -1745,9 +2012,12 @@ static void gerar_funcao(Node *f, int ind, Classe *classe, const char *nome_forc
 
     const char *nome = nome_forcado ? nome_forcado : nome_py(f->s);
     if (classe) linha(0, "");
+    if (f->flag & F_ASYNC) linha(ind, "@dart_async");
+    if (f->flag & F_SYNC_STAR) linha(ind, "@sync_gen");
+    if (f->flag & F_ASYNC_STAR) linha(ind, "@async_gen");
     if (classe && (f->flag & F_STATIC)) linha(ind, "@staticmethod");
     char *rh = (eh_gerador_ou_async(f) || !ret) ? NULL : tipo_hint(ret);
-    linha(ind, "def %s(%s)%s%s:", nome, params,
+    linha(ind, "%sdef %s(%s)%s%s:", (f->flag & (F_ASYNC | F_ASYNC_STAR)) ? "async " : "", nome, params,
           rh ? " -> " : "", rh ? rh : "");
     for (int i = 0; i < novo->globais.n; i++) linha(ind + 1, "global %s", novo->globais.v[i]);
     for (int i = 0; i < novo->nonlocais.n; i++) linha(ind + 1, "nonlocal %s", novo->nonlocais.v[i]);
@@ -1904,6 +2174,20 @@ static void gerar_construtor(Classe *cl, Node *ctor, int ind, const char *nome_m
     } else if (!chamou_super && cl->excecao) {
         linha(i1, "Exception.__init__(self)");
     }
+    /* argumentos de tipo inferidos pelos argumentos do construtor */
+    if (cl->tparams && !cl->eh_enum) {
+        SB sb = {0};
+        sb_add(&sb, "");
+        for (int i = 0; ps && i < ps->n; i++) {
+            Node *p = ps->c[i];
+            Node *t = p->c[0] ? p->c[0] : tipo_campo(cl, p->s);
+            if (!t || t->k != N_TYPE || t->n) continue;
+            for (int j = 0; j < cl->tparams->n; j++)
+                if (igual(cl->tparams->c[j]->s, t->s) && !strstr(sb.b ? sb.b : "", fmt("'%s'", t->s)))
+                    sb_add(&sb, fmt("'%s': runtimeType(%s), ", t->s, nome_py(p->s)));
+        }
+        linha(i1, "self._targs = {%s}", sb.b);
+    }
     /* 4. corpo */
     if (body && body->k == N_BLOCK) for (int i = 0; i < body->n; i++) comando(body->c[i], i1);
     if (corpo.n == 0) linha(i1, "pass");
@@ -1938,6 +2222,12 @@ static void gerar_classe(Node *c) {
 
     linha(ind, "class %s(%s):", cl->nome, bases.b);
     size_t inicio = cur->n;
+    if (cl->tparams) {
+        SB tp = {0};
+        sb_add(&tp, "");
+        for (int i = 0; i < cl->tparams->n; i++) sb_add(&tp, fmt("'%s', ", cl->tparams->c[i]->s));
+        linha(ind + 1, "_tparams = (%s)", tp.b);
+    }
 
     Node *campos = mk(N_BLOCK, NULL);
     for (int i = 0; membros && i < membros->n; i++) {
