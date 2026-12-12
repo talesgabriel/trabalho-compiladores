@@ -1,0 +1,101 @@
+PROMPTS UTILIZADOS NA GERAÇÃO DOS EXEMPLOS - LINGUAGEM DE ORIGEM (DART)
+Disciplina: Compiladores - Semestre 2026.2
+
+Ferramenta de IA generativa: Claude opus 5.5∆
+Configurações: Interface web (chat), configurações padrão, sem ajustes de parâmetros
+Observação: cada prompt foi utilizado em uma conversa separada. Todos os códigos gerados foram revisados e executados pelo grupo com o Dart SDK 3.x .
+
+======================================================================
+01_tipos_basicos.dart
+======================================================================
+Escreva um programa Dart 3 (arquivo 01_tipos_basicos.dart) que demonstre os tipos básicos usando como cenário uma calculadora de conversão de unidades. Quero ver: o int nativo de 64 bits com sinal, imprimindo os limites com -(1 << 63) e (1 << 63) - 1 e mostrando o overflow com wraparound; um comentário explicando que, compilado para JavaScript, o int vira Number e só é exato até 2^53; double como IEEE 754 de 64 bits, com o clássico 0.1 + 0.2 e o uso de toStringAsFixed; num recebendo tanto int quanto double; String como sequência imutável de unidades UTF-16, comparando .length e .runes.length em uma string com emoji; e bool sem truthiness (comente que if (1) não compila). Mostre também que os tipos básicos são objetos, chamando métodos direto no literal (5.isEven, 3.14.round()). Sem pacotes externos, com main() executável via dart run, comentários em português explicando cada conceito e a saída esperada comentada ao lado de cada print.
+
+======================================================================
+02_colecoes.dart
+======================================================================
+Crie 02_colecoes.dart em Dart 3 modelando o estoque de uma pequena loja. Use List.filled para uma lista de tamanho fixo e mostre, com try/catch, que add lança UnsupportedError; uma List expansível com literal tipado <int>[]; um Set para eliminar códigos duplicados; e um Map<String, int> de produto → quantidade, iterando por .entries. Inclua um Record nomeado ({String nome, double preco}) retornado por uma função, demonstrando a igualdade estrutural entre dois records; um enum aprimorado (enhanced enum) com campo e método, ex: Categoria com uma taxa de imposto; e um Uint8List mostrando que atribuir 300 armazena só os 8 bits menos significativos (44), em contraste com um Float64List. Comentários em português ligando cada estrutura à forma como é implementada/acessada, saída esperada ao lado de cada print, sem dependências externas.
+
+======================================================================
+03_variaveis_referencias.dart
+======================================================================
+Escreva 03_variaveis_referencias.dart (Dart 3, sound null safety) simulando o cadastro de usuários de um app. Demonstre: inferência com var e o fato de o tipo ficar fixo após a inferência (comente a linha que não compila); dynamic adiando a verificação, provocando um NoSuchMethodError em tempo de execução capturado com try/catch; tipos anuláveis (String?) com ?., ?? e o operador !; final versus const, mostrando que uma lista final ainda pode ser mutada e uma const não; canonicalização de const com identical(); e late com inicializador preguiçoso (print dentro do inicializador para provar que ele só roda no primeiro acesso). Finalize mostrando o aliasing de referências: final b = a; b.add(...) altera a. Comentários didáticos em português e saída esperada em cada print.
+
+======================================================================
+04_identificadores.dart
+======================================================================
+Crie 04_identificadores.dart em Dart 3 com o tema de um sistema de biblioteca. Mostre que os identificadores diferenciam maiúsculas de minúsculas (livro e Livro coexistindo), o uso válido de _ e $ em nomes, e que um identificador não pode começar com dígito (linha comentada). Use uma classe com membro _privado e explique em comentário que a privacidade é por biblioteca (arquivo), não por classe. Separe nos comentários as palavras reservadas (class, if, return), as built-in identifiers (abstract, dynamic, late), que não podem nomear tipos, e as contextuais: use async como nome de variável em uma função comum e explique por que await e yield não podem ser identificadores dentro de funções async/geradoras. Siga lowerCamelCase para variáveis e UpperCamelCase para tipos. main() executável, saídas comentadas.
+
+======================================================================
+05_escopo_closures.dart
+======================================================================
+Escreva 05_escopo_closures.dart (Dart 3) usando como cenário um gerador de senhas de atendimento. Demonstre escopo léxico com blocos aninhados e sombreamento (shadowing) de variável; uma função contador() que retorna uma closure int Function() mantendo n vivo após o retorno da função externa, criando dois contadores independentes para provar que cada closure tem seu próprio ambiente; e o comportamento do for do Dart, que cria uma nova variável a cada iteração: guarde closures em uma lista dentro de um for e mostre que imprimem 0, 1, 2 (comente a diferença para o var do JavaScript). Comentários em português sobre tempo de vida do armazenamento versus escopo, e saída esperada ao lado dos prints.
+
+======================================================================
+06_operadores.dart
+======================================================================
+Crie 06_operadores.dart em Dart 3 com o tema de física 2D. Demonstre precedência (2 + 3 * 4), associatividade à esquerda (20 - 5 - 3) e à direita (a = b = 0), a diferença entre / (sempre double) e ~/ (divisão inteira), % com operando negativo, e curto-circuito em &&, || e ?? usando funções com print para provar que o lado direito não é avaliado. Inclua ??= e o operador cascata (..). Por fim, crie uma classe imutável Vetor com sobrecarga de +, *, unário - e ==, sobrescrevendo hashCode de forma consistente, e comente que o operando da esquerda define qual método é chamado e que a sobrecarga não altera a precedência. Saídas comentadas e explicações em português.
+
+======================================================================
+07_condicionais.dart
+======================================================================
+Escreva 07_condicionais.dart (Dart 3) classificando o resultado de alunos. Use if/else exigindo expressão bool, o operador ternário como expressão, um switch expression com padrões relacionais (>= 7 => 'Aprovado', >= 5 => 'Recuperação', _ => 'Reprovado'), if-case desestruturando um Record ou um Map JSON (ex: if (json case {'nota': int n})), e um switch statement com vários casos, sem break, explicando que não há fall-through quando o caso tem corpo. Inclua uma sealed class com subclasses e um switch exaustivo sobre ela, comentando que o compilador verifica a exaustividade. Comente também, em alto nível, que o compilador traduz condicionais em testes e desvios e pode implementar switch como cadeia de comparações ou tabela de saltos. Saídas comentadas.
+
+======================================================================
+08_repeticao.dart
+======================================================================
+Crie 08_repeticao.dart em Dart 3 processando a fila de pedidos de um restaurante. Demonstre: for clássico com início, teste e atualização; while com teste antes do corpo; do-while executando pelo menos uma vez mesmo com a condição falsa; for-in sobre um Iterable e sobre map.entries; continue pulando pedidos cancelados; break encerrando o laço; um break rotulado (label) saindo de laços aninhados; e return dentro de laço encerrando a função. Inclua collection-for e collection-if dentro de um literal de lista. Comente que o for-in é açúcar sintático sobre um Iterator (mostre a versão equivalente com moveNext/current). Saídas comentadas, explicações em português.
+
+======================================================================
+09_funcoes.dart
+======================================================================
+Escreva 09_funcoes.dart (Dart 3) com o tema de uma conta bancária. Mostre uma função de topo com corpo em bloco, uma função com sintaxe de seta (=>), uma função local recursiva (ex: fatorial para cálculo de juros), um método de instância chamado com um receptor, um método estático, getters e setters, e funções void comparadas com funções que retornam valor. Mostre também um tear-off (passar conta.depositar sem chamar) e comente que, em Dart, funções são objetos do tipo Function. main() executável, comentários em português e saídas esperadas.
+
+======================================================================
+10_parametros.dart
+======================================================================
+Crie 10_parametros.dart em Dart 3 para uma API fictícia de agendamento de consultas. Demonstre parâmetros posicionais obrigatórios, posicionais opcionais [ ] com valor padrão (comente que o padrão precisa ser constante) e nomeados { } com required e com valor padrão. Depois, prove que o Dart passa por valor da referência: uma função que faz lista.add() altera o objeto do chamador, enquanto reatribuir o parâmetro (lista = []) não afeta o original; repita com um int para mostrar que tipos imutáveis não podem ser alterados. Comente que não existem parâmetros ref/out e que "nomeado" não significa passagem por nome. Saídas comentadas.
+
+======================================================================
+11_lambdas_callbacks.dart
+======================================================================
+Escreva 11_lambdas_callbacks.dart (Dart 3) implementando um pipeline de filtros de imagem simulado sobre uma List<int> de pixels. Defina typedef Filtro = int Function(int); uma função aplicar que recebe o filtro como callback (subprograma delegado); lambdas com seta e com bloco; uma função que retorna outra função (fábrica de filtros com parâmetro capturado); composição de funções; e uso de map, where, fold e reduce. Comente que o Dart não tem palavra-chave delegate porque funções são valores de primeira classe. Explicações em português e saídas esperadas.
+
+======================================================================
+12_genericos.dart
+======================================================================
+Crie 12_genericos.dart em Dart 3 implementando um repositório genérico de dados. Mostre a função genérica T primeiro<T>(List<T> xs); uma classe Repositorio<T> com add, buscar e listar; restrição de tipo com T extends num em uma função de soma/média; inferência de argumentos de tipo (chamar sem <int>); e uma classe Par<A, B>. Demonstre que os genéricos do Dart são reificados: em tempo de execução, <int>[] is List<int> é true e is List<String> é false (comente o contraste com o type erasure do Java). Saídas comentadas e explicações em português.
+
+======================================================================
+13_geradores.dart
+======================================================================
+Escreva 13_geradores.dart (Dart 3) simulando a leitura de sensores. Use um gerador sync* para a sequência de Fibonacci infinita, consumida com .take(10), e prove a avaliação preguiçosa com prints dentro do gerador (o corpo só roda quando o próximo valor é pedido). Crie um gerador async* que emite leituras com Future.delayed, consumido com await for, e use yield* para delegar a outro gerador. Comente que esses geradores são co-rotinas: suspendem no yield e retomam no próximo pedido. main() async, saídas comentadas.
+
+======================================================================
+14_async_future.dart
+======================================================================
+Crie 14_async_future.dart em Dart 3 simulando o download de arquivos. Mostre Future<T> com async/await, Future.delayed, encadeamento com then/catchError e a equivalência com try/await. A parte principal deve demonstrar a ordem de execução no event loop: misture prints síncronos, scheduleMicrotask, Future.microtask, Future(() {}) e Future.delayed(Duration.zero) e comente a saída esperada, explicando que a fila de microtasks é esvaziada antes da fila de eventos. Inclua um laço síncrono pesado mostrando que ele bloqueia o isolate, e comente que marcar uma função como async não a coloca em outra thread.
+
+======================================================================
+15_isolates.dart
+======================================================================
+Escreva 15_isolates.dart (Dart 3, plataforma nativa) para processar números primos em paralelo. Use Isolate.run para contar primos até 2 milhões sem bloquear o isolate principal, medindo o tempo com Stopwatch. Depois use Isolate.spawn com SendPort e ReceivePort para um worker de longa duração que recebe tarefas e devolve resultados por mensagens. Comente que os isolates não compartilham memória, que as mensagens são copiadas e que dart:isolate não está disponível na web. Saídas comentadas, explicações em português.
+
+======================================================================
+16_sincronizacao.dart
+======================================================================
+Crie 16_sincronizacao.dart em Dart 3 com o cenário de reservas de assentos em um cinema. Primeiro, provoque uma condição de corrida lógica: duas funções async leem o número de assentos livres, fazem um await (simulando I/O) e depois decrementam, resultando em overbooking. Em seguida, corrija serializando as operações com uma fila de Futures (um "lock" simples implementado à mão). Mostre também Future.wait reunindo várias consultas em paralelo (comente que ele não é um mutex) e um Completer<T> adaptando uma API baseada em callback para Future, concluindo com complete e completeError. Comentários em português e saídas esperadas.
+
+======================================================================
+17_excecoes.dart
+======================================================================
+Escreva 17_excecoes.dart (Dart 3) validando um formulário de matrícula. Crie a exceção personalizada NotaInvalida implements Exception com mensagem e toString. Demonstre try/on/catch com tipos específicos (FormatException via int.parse, RangeError via acesso fora do índice), captura da pilha com catch (e, s), rethrow preservando o stack trace original, finally executando tanto na saída normal quanto na excepcional, e propagação de uma exceção por várias funções até ser tratada. Comente a diferença conceitual entre Exception (falha esperada e recuperável) e Error (defeito de programação), que o Dart não tem exceções verificadas (não existe throws) e mostre o tratamento de erro assíncrono com try/await. Saídas comentadas.
+
+======================================================================
+18_streams_eventos.dart
+======================================================================
+Crie 18_streams_eventos.dart em Dart 3 simulando eventos de um sistema de monitoramento. Use um StreamController<String> com listen registrando onData, onError e onDone; emita dados com add, um erro com addError e encerre com close. Guarde a StreamSubscription e demonstre pause, resume e cancel. Compare stream single-subscription com broadcast (dois ouvintes) e transforme eventos com where e map. Use Stream.periodic como fonte de eventos de temporizador. Comente que cliques e teclas viriam de APIs de interface, mas seguem o mesmo modelo de Stream. Saídas comentadas, explicações em português.
+
+======================================================================
+README.md (pasta exemplos-origem)
+======================================================================
+Escreva o README.md da pasta exemplos-origem de um repositório de exemplos em Dart 3. Inclua uma tabela relacionando cada arquivo (01_tipos_basicos.dart a 18_streams_eventos.dart) ao tópico que ele cobre; instruções de instalação do Dart SDK no Windows (winget ou choco), no Linux (apt) e no macOS (brew); verificação com dart --version; execução com dart run <arquivo>.dart; e uma observação de que 15_isolates.dart exige a plataforma nativa.
