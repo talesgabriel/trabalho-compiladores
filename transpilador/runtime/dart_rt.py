@@ -7,7 +7,7 @@ cuida da semântica que não tem equivalente direto em Python:
   - ~/ trunca para zero, % nunca é negativo, 1 / 0 vale Infinity;
   - métodos da biblioteca padrão de Dart (length, where, toStringAsFixed...)
     sobre tipos nativos do Python (int, float, str, list, dict);
-  - Set ordenado e listas de tamanho fixo;
+  - records, enums, Set ordenado, listas de tamanho fixo e constantes;
   - exceções de Dart (FormatException, RangeError, StateError...);
   - Iterable preguiçoso.
 """
@@ -139,6 +139,91 @@ class DartType(DartObject):
 
     def __hash__(self):
         return hash(self.nome)
+
+
+class Late:
+    """Campo 'late final x = expr': calculado no primeiro acesso."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.nome = None
+
+    def __set_name__(self, dono, nome):
+        self.nome = '_late_' + nome
+
+    def __get__(self, obj, dono=None):
+        if obj is None:
+            return self
+        if self.nome not in obj.__dict__:
+            obj.__dict__[self.nome] = self.fn(obj)
+        return obj.__dict__[self.nome]
+
+    def __set__(self, obj, valor):
+        obj.__dict__[self.nome] = valor
+
+
+class Record(DartObject):
+    """Record de Dart: (1, 'a') ou (nome: 'Ana', idade: 20)."""
+    __slots__ = ('_pos', '_nom')
+
+    def __reduce__(self):
+        return (_novo_record, (self._pos, self._nom))
+
+    def __init__(self, *pos, **nom):
+        object.__setattr__(self, '_pos', pos)
+        object.__setattr__(self, '_nom', nom)
+
+    def __getattr__(self, nome):
+        nom = object.__getattribute__(self, '_nom')
+        if nome in nom:
+            return nom[nome]
+        if nome.startswith('S_') and nome[2:].isdigit():      # $1, $2 ...
+            return object.__getattribute__(self, '_pos')[int(nome[2:]) - 1]
+        raise AttributeError(nome)
+
+    def __eq__(self, o):
+        return isinstance(o, Record) and self._pos == o._pos and self._nom == o._nom
+
+    def __hash__(self):
+        return hash((self._pos, tuple(sorted(self._nom.items()))))
+
+    def __iter__(self):
+        return iter(self._pos)
+
+    def __len__(self):
+        return len(self._pos)
+
+    def __getitem__(self, i):
+        return self._pos[i]
+
+    def toString(self):
+        partes = [dstr(x) for x in self._pos] + ['%s: %s' % (k, dstr(v)) for k, v in self._nom.items()]
+        return '(' + ', '.join(partes) + ')'
+
+    @property
+    def runtimeType(self):
+        partes = [_nome_tipo(x) for x in self._pos]
+        if self._nom:
+            partes.append('{' + ', '.join('%s %s' % (_nome_tipo(v), k) for k, v in self._nom.items()) + '}')
+        return DartType('(' + ', '.join(partes) + ')')
+
+
+def _novo_record(pos, nom):
+    return Record(*pos, **nom)
+
+
+class DartEnum(DartObject):
+    """Base dos enums traduzidos."""
+
+    def __init__(self, nome, indice):
+        self.name = nome
+        self.index = indice
+
+    def toString(self):
+        return '%s.%s' % (type(self).__name__, self.name)
+
+    def compareTo(self, o):
+        return self.index - o.index
 
 
 class MapEntry(DartObject):
@@ -318,6 +403,13 @@ class DartThrown(Exception):
         return dstr(self.valor)
 
 
+def raise_(valor):
+    """throw valor: começa um stack trace novo a partir daqui."""
+    if isinstance(valor, BaseException):
+        raise valor.with_traceback(None)
+    raise DartThrown(valor)
+
+
 def dart_exc(e):
     """Converte a exceção capturada pelo Python no objeto que o Dart veria."""
     if isinstance(e, DartThrown):
@@ -353,6 +445,29 @@ def _texto_excecao(e):
     if d is e:
         return '%s: %s' % (type(e).__name__, e)
     return dstr(d)
+
+
+class StackTrace(DartObject):
+    def __init__(self, excecao=None):
+        self.excecao = excecao
+
+    def toString(self):
+        tb = self.excecao.__traceback__ if self.excecao is not None else None
+        quadros = traceback.extract_tb(tb) if tb else traceback.extract_stack()[:-1]
+        quadros = [q for q in quadros if not q.filename.endswith('dart_rt.py')]
+        linhas = []
+        for i, q in enumerate(reversed(quadros)):
+            linhas.append('#%-6d %s (%s:%d)' % (i, q.name, q.filename, q.lineno))
+        return '\n'.join(linhas)
+
+    @staticmethod
+    def get_current():
+        return StackTrace()
+
+
+# =============================================================================
+# Operações numéricas e de igualdade com a semântica de Dart
+# =============================================================================
 
 
 def idiv(a, b):
@@ -431,6 +546,36 @@ def hash_all(*vals):
     return hash(tuple(vals))
 
 
+def set_attr(obj, nome, valor):
+    setattr(obj, nome, valor)
+    return valor
+
+
+def set_item(obj, chave, valor):
+    obj[chave] = valor
+    return valor
+
+
+def inc_attr(obj, nome, d, pos=False):
+    antes = getattr(obj, nome)
+    setattr(obj, nome, antes + d)
+    return antes if pos else antes + d
+
+
+def inc_item(obj, chave, d, pos=False):
+    antes = obj[chave]
+    obj[chave] = antes + d
+    return antes if pos else antes + d
+
+
+class classproperty:
+    def __init__(self, f):
+        self.f = f
+
+    def __get__(self, obj, dono):
+        return self.f(dono)
+
+
 double_infinity = math.inf
 double_negativeInfinity = -math.inf
 double_nan = math.nan
@@ -454,6 +599,7 @@ _TIPOS = {
     'Map': lambda v: isinstance(v, dict),
     'Set': lambda v: isinstance(v, DartSet),
     'Iterable': lambda v: isinstance(v, (list, DartSet, DartIterable)),
+    'Record': lambda v: isinstance(v, Record),
     'Exception': lambda v: isinstance(v, DartExceptionBase),
     'Error': lambda v: isinstance(v, ErrorBase),
     'Type': lambda v: isinstance(v, DartType),
@@ -696,6 +842,45 @@ class DartIterator(DartObject):
             return False
 
 
+def const_list(itens):
+    chave = ('L',) + tuple(_chave_const(x) for x in itens)
+    if chave not in _CONST:
+        _CONST[chave] = ConstList(itens)
+    return _CONST[chave]
+
+
+def const_map(pares):
+    if isinstance(pares, dict):
+        pares = list(pares.items())
+    chave = ('M',) + tuple((_chave_const(k), _chave_const(v)) for k, v in pares)
+    if chave not in _CONST:
+        _CONST[chave] = ConstMap(pares)
+    return _CONST[chave]
+
+
+def const_set(itens):
+    chave = ('S',) + tuple(_chave_const(x) for x in itens)
+    if chave not in _CONST:
+        _CONST[chave] = ConstSet(itens)
+    return _CONST[chave]
+
+
+def const_obj(classe, *a, **k):
+    """const Classe(...): objetos constantes iguais são o mesmo objeto."""
+    chave = ('O', classe) + tuple(_chave_const(x) for x in a) + tuple(
+        (n, _chave_const(v)) for n, v in sorted(k.items()))
+    if chave not in _CONST:
+        _CONST[chave] = classe(*a, **k)
+    return _CONST[chave]
+
+
+_CONST = {}
+
+
+def _chave_const(x):
+    if isinstance(x, (list, dict, DartObject)):
+        return id(x)
+    return (type(x), x)
 
 
 class List(DartObject):

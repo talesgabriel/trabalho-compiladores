@@ -4,7 +4,7 @@ Repositório do trabalho da disciplina de Compiladores (semestre 2026.2): o **da
 
 O repositório reúne o transpilador e os programas de exemplo na linguagem de origem, que demonstram conceitos de linguagens de programação: tipos, escopo, operadores, controle de fluxo, subprogramas, genéricos, concorrência, exceções e eventos.
 
-Situação atual do transpilador: **léxico, sintático e geração de Python para o núcleo da linguagem**.
+Situação atual do transpilador: **léxico, sintático e geração de Python com classes, enums, records, coleções e exceções**.
 
 ## Estrutura
 

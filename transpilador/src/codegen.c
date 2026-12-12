@@ -6,11 +6,11 @@
  *
  * Organização:
  *   1. utilitários (texto, nomes)
- *   2. tabelas: escopos e variáveis
+ *   2. tabelas: escopos, variáveis, classes e seus membros
  *   3. expressões      (expr)
  *   4. padrões: por enquanto, só constantes em case
  *   5. comandos        (comando)
- *   6. funções
+ *   6. funções, classes e enums
  *   7. programa
  */
 #include <stdio.h>
@@ -482,6 +482,25 @@ static Ex id_py(const char *nome) {
     if (nome[0] == '\x01') return ex(strdup(nome + 1), PR_ATOMO);   /* nome interno, sem tradução */
     Var *v = achar_var(nome);
     if (v && v->k == V_LOCAL && v->dono != &modulo_fn) return ex(dup(v->py), PR_ATOMO);
+    /* membro implícito (this.x ou Classe.x) dentro de um método */
+    Func *f = fn;
+    while (f && !f->classe && f->pai) f = f->pai;
+    if (f && f->classe && !(v && v->dono != &modulo_fn)) {
+        Membro *m = membro_de(f->classe, nome);
+        if (m) {
+            if (m->estatico) {
+                /* o membro estático é da classe onde foi declarado */
+                Classe *c = f->classe;
+                for (Classe *k = c; k; k = k->super_ ? achar_classe(k->super_) : NULL) {
+                    int achou = 0;
+                    for (Membro *mm = k->membros; mm; mm = mm->prox) if (mm == m) achou = 1;
+                    if (achou) { c = k; break; }
+                }
+                return ex(fmt("%s.%s", c->nome, nome_py(nome)), PR_POS);
+            }
+            if (!f->estatico) return ex(fmt("self.%s", nome_py(nome)), PR_POS);
+        }
+    }
     if (v) return ex(dup(v->py), PR_ATOMO);
     char *tp = tparam_expr(nome);
     if (tp) return ex(tp, PR_POS);
@@ -595,16 +614,118 @@ static int elem_simples(Node *e) { return e->k != N_SPREAD && e->k != N_CIF && e
 
 /* Expressão Python que produz os valores de um elemento de coleção */
 static char *iteravel_elem(Node *e) {
-    erro(e, "spread, if e for dentro de coleções ainda não são suportados");
-    return NULL;
+    switch (e->k) {
+    case N_SPREAD:
+        return e->flag ? fmt("(%s or ())", e_s(e->c[0])) : e_s(e->c[0]);
+    case N_CIF: {
+        char *c = par(expr(e->c[0]), PR_OR);
+        char *a = elem_simples(e->c[1]) ? fmt("(%s,)", par(expr(e->c[1]), PR_TERN)) : iteravel_elem(e->c[1]);
+        char *b = !e->c[2] ? strdup("()") : elem_simples(e->c[2]) ? fmt("(%s,)", par(expr(e->c[2]), PR_TERN))
+                                                                  : iteravel_elem(e->c[2]);
+        return fmt("(%s if %s else %s)", a, c, b);
+    }
+    case N_CFOR: {
+        if (e->flag) {
+            /* for clássico dentro de coleção: só a forma que vira range() */
+            Node *ini = e->c[0], *cond = e->c[1], *upd = e->c[3], *b = e->c[2];
+            if (!ini || ini->k != N_DECLS || ini->n != 1 || !cond || cond->k != N_BINOP ||
+                !upd || upd->n != 1 || cond->c[0]->k != N_ID || !igual(cond->c[0]->s, ini->c[0]->s))
+                erro(e, "for clássico dentro de coleção só é suportado na forma for (var i = a; i < b; i++)");
+            Node *u = upd->c[0]->c[0];
+            int passo = (u->k == N_POSTINC || u->k == N_PREINC) && igual(u->s, "++") ? 1 :
+                        (u->k == N_POSTINC || u->k == N_PREINC) ? -1 : 0;
+            if (!passo) erro(e, "for clássico dentro de coleção só é suportado com i++ ou i--");
+            const char *op = cond->s;
+            abre_escopo();
+            char *a = e_s(ini->c[0]->c[1]);
+            char *lim = par(expr(cond->c[1]), PR_SOMA + 1);
+            char *fim = igual(op, "<=") ? fmt("%s + 1", lim) : igual(op, ">=") ? fmt("%s - 1", lim) : lim;
+            Var *v = declarar(ini->c[0]->s, ini->c[0]->c[0], V_LOCAL, 1);
+            char *rng = passo == 1 ? fmt("range(%s, %s)", a, fim) : fmt("range(%s, %s, -1)", a, fim);
+            char *r = elem_simples(b) ? fmt("(%s for %s in %s)", par(expr(b), PR_TERN), v->py, rng)
+                                      : fmt("(_v for %s in %s for _v in %s)", v->py, rng, iteravel_elem(b));
+            fecha_escopo();
+            return r;
+        }
+        Node *var = e->c[0];
+        abre_escopo();
+        char *it = e_s(e->c[1]);
+        char *alvo;
+        if (var->k == N_FORVAR) alvo = declarar(var->s, var->c[0], V_LOCAL, 0)->py;
+        else alvo = temp("e");
+        char *corpo;
+        Node *b = e->c[2];
+        char *r;
+        if (var->k != N_FORVAR) {
+            /* padrão: (inicio, fim) -> desestrutura com um gerador auxiliar */
+            Nomes antes = fn->nomes_py;
+            (void)antes;
+            char *cond = padrao_cond(var, alvo, 1);
+            corpo = elem_simples(b) ? fmt("(%s,)", par(expr(b), PR_TERN)) : iteravel_elem(b);
+            r = fmt("(_v for %s in %s if %s for _v in %s)", alvo, par(ex(it, PR_POS), PR_OR), cond ? cond : "True", corpo);
+        } else if (b->k == N_CIF && !b->c[2] && elem_simples(b->c[1])) {
+            r = fmt("(%s for %s in %s if %s)", par(expr(b->c[1]), PR_TERN), alvo, it, par(expr(b->c[0]), PR_OR));
+        } else if (elem_simples(b)) {
+            r = fmt("(%s for %s in %s)", par(expr(b), PR_TERN), alvo, it);
+        } else {
+            corpo = iteravel_elem(b);
+            r = fmt("(_v for %s in %s for _v in %s)", alvo, it, corpo);
+        }
+        fecha_escopo();
+        return r;
+    }
+    default:
+        return fmt("(%s,)", par(expr(e), PR_TERN));
+    }
 }
 
 /* elementos de um Map: entradas k: v, ou **dict para spread / if / for */
 static char *entradas_mapa(Node *e);
 
 static char *dict_elem(Node *e) {
-    if (e->k == N_PAIR) return fmt("{%s: %s}", par(expr(e->c[0]), PR_TERN), par(expr(e->c[1]), PR_TERN));
-    erro(e, "spread, if e for dentro de coleções ainda não são suportados");
+    switch (e->k) {
+    case N_PAIR: return fmt("{%s: %s}", par(expr(e->c[0]), PR_TERN), par(expr(e->c[1]), PR_TERN));
+    case N_SPREAD: return e->flag ? fmt("(%s or {})", e_s(e->c[0])) : e_s(e->c[0]);
+    case N_CIF:
+        return fmt("(%s if %s else %s)", dict_elem(e->c[1]), par(expr(e->c[0]), PR_OR),
+                   e->c[2] ? dict_elem(e->c[2]) : "{}");
+    case N_CFOR: {
+        if (e->flag) {
+            /* for clássico dentro de coleção: só a forma que vira range() */
+            Node *ini = e->c[0], *cond = e->c[1], *upd = e->c[3], *b = e->c[2];
+            if (!ini || ini->k != N_DECLS || ini->n != 1 || !cond || cond->k != N_BINOP ||
+                !upd || upd->n != 1 || cond->c[0]->k != N_ID || !igual(cond->c[0]->s, ini->c[0]->s))
+                erro(e, "for clássico dentro de coleção só é suportado na forma for (var i = a; i < b; i++)");
+            Node *u = upd->c[0]->c[0];
+            int passo = (u->k == N_POSTINC || u->k == N_PREINC) && igual(u->s, "++") ? 1 :
+                        (u->k == N_POSTINC || u->k == N_PREINC) ? -1 : 0;
+            if (!passo) erro(e, "for clássico dentro de coleção só é suportado com i++ ou i--");
+            const char *op = cond->s;
+            abre_escopo();
+            char *a = e_s(ini->c[0]->c[1]);
+            char *lim = par(expr(cond->c[1]), PR_SOMA + 1);
+            char *fim = igual(op, "<=") ? fmt("%s + 1", lim) : igual(op, ">=") ? fmt("%s - 1", lim) : lim;
+            Var *v = declarar(ini->c[0]->s, ini->c[0]->c[0], V_LOCAL, 1);
+            char *rng = passo == 1 ? fmt("range(%s, %s)", a, fim) : fmt("range(%s, %s, -1)", a, fim);
+            char *r = elem_simples(b) ? fmt("(%s for %s in %s)", par(expr(b), PR_TERN), v->py, rng)
+                                      : fmt("(_v for %s in %s for _v in %s)", v->py, rng, iteravel_elem(b));
+            fecha_escopo();
+            return r;
+        }
+        Node *var = e->c[0];
+        abre_escopo();
+        char *it = e_s(e->c[1]);
+        char *alvo = var->k == N_FORVAR ? declarar(var->s, var->c[0], V_LOCAL, 0)->py : temp("e");
+        char *r;
+        if (e->c[2]->k == N_PAIR)
+            r = fmt("{%s: %s for %s in %s}", e_s(e->c[2]->c[0]), e_s(e->c[2]->c[1]), alvo, it);
+        else
+            r = fmt("{_k: _v for %s in %s for _k, _v in %s.items()}", alvo, it, dict_elem(e->c[2]));
+        fecha_escopo();
+        return r;
+    }
+    default: erro(e, "elemento inválido em literal de Map");
+    }
     return NULL;
 }
 
@@ -851,6 +972,15 @@ static Ex expr(Node *n) {
         return ex(sb.b, PR_ATOMO);
     }
     case N_ID: return id_py(n->s);
+    case N_THIS: return ex(strdup("self"), PR_ATOMO);
+    case N_SUPER: return ex(strdup("super()"), PR_POS);
+    case N_CSELF: return ex(dup(cascata_alvo), PR_ATOMO);
+    case N_CONST: {
+        int salvo = em_const; em_const = 1;
+        Ex e = expr(n->c[0]);
+        em_const = salvo;
+        return e;
+    }
     case N_TYPEINST: return expr(n->c[0]);
 
     case N_LIST: {
@@ -867,6 +997,7 @@ static Ex expr(Node *n) {
         char *itens = itens_lista(n);
         return ex(fmt("%s([%s])", em_const ? "const_set" : "DartSet", itens), PR_POS);
     }
+    case N_RECORD: return ex(fmt("Record(%s)", args_py(n)), PR_POS);
     case N_LAMBDA: return lambda_py(n);
 
     case N_BINOP: {
@@ -931,6 +1062,8 @@ static Ex expr(Node *n) {
         return ex(fmt("at(%s, %s)", par(expr(n->c[0]), PR_TERN), par(expr(n->c[1]), PR_TERN)), PR_POS);
     }
     case N_NOTNULL: return ex(fmt("nn(%s)", par(expr(n->c[0]), PR_TERN)), PR_POS);
+    case N_CASCADE: return cascata_py(n);
+    case N_THROW: return ex(fmt("raise_(%s)", par(expr(n->c[0]), PR_TERN)), PR_POS);
     default:
         erro(n, fmt("expressão não suportada (%s)", nome_kind(n->k)));
     }
@@ -1118,6 +1251,18 @@ static void expr_cmd(Node *e, int ind) {
         linha(ind, "%s %s= 1", a, igual(e->s, "++") ? "+" : "-");
         return;
     }
+    case N_CASCADE: {
+        char *t = temp("c");
+        linha(ind, "%s = %s", t, e_s(e->c[0]));
+        char *salvo = cascata_alvo;
+        cascata_alvo = t;
+        for (int i = 1; i < e->n; i++) expr_cmd(e->c[i], ind);
+        cascata_alvo = salvo;
+        return;
+    }
+    case N_THROW:
+        linha(ind, "raise_(%s)", e_s(e->c[0]));
+        return;
     default:
         linha(ind, "%s", e_s(e));
     }
@@ -1422,9 +1567,13 @@ static void comando(Node *n, int ind) {
     case N_FOR: comando_for(n, ind); break;
     case N_FORIN: comando_forin(n, ind); break;
     case N_SWITCH: comando_switch(n, ind); break;
+    case N_LABELED:
+        rotulo_pendente = n->s;
+        comando(n->c[0], ind);
+        rotulo_pendente = NULL;
+        break;
     case N_BREAK: {
-        if (n->s) erro(n, "break com rótulo ainda não é suportado");
-        if (0) {
+        if (n->s) {
             for (int i = fn->n_lacos - 1; i >= 0; i--) {
                 Laco *l = &fn->lacos[i];
                 if (igual(l->rotulo, n->s)) {
@@ -1456,6 +1605,8 @@ static void comando(Node *n, int ind) {
         if (n->n && n->c[0]) linha(ind, "return %s", e_s(n->c[0]));
         else linha(ind, "return");
         break;
+    case N_TRY: comando_try(n, ind); break;
+    case N_RETHROW: linha(ind, "raise"); break;
     case N_ASSERT: linha(ind, "assert_(%s)", args_py(n->c[0])); break;
     default:
         erro(n, fmt("comando não suportado (%s)", nome_kind(n->k)));
@@ -1464,7 +1615,7 @@ static void comando(Node *n, int ind) {
 }
 
 /* ============================================================
- * 6. Funções
+ * 6. Funções, classes e enums
  * ============================================================ */
 
 static char *tipo_hint(Node *t);
@@ -1603,11 +1754,365 @@ static void gerar_funcao(Node *f, int ind, Classe *classe, const char *nome_forc
     sb_add(cur, corpo.b);
 }
 
+/* ---------- classes ---------- */
 
+static const char *op_metodo(const char *op, int nparams) {
+    if (igual(op, "+")) return "__add__";
+    if (igual(op, "-")) return nparams ? "__sub__" : "__neg__";
+    if (igual(op, "*")) return "__mul__";
+    if (igual(op, "/")) return "__truediv__";
+    if (igual(op, "~/")) return "__floordiv__";
+    if (igual(op, "%")) return "__mod__";
+    if (igual(op, "==")) return "__eq__";
+    if (igual(op, "<")) return "__lt__";
+    if (igual(op, ">")) return "__gt__";
+    if (igual(op, "<=")) return "__le__";
+    if (igual(op, ">=")) return "__ge__";
+    if (igual(op, "[]")) return "__getitem__";
+    if (igual(op, "[]=")) return "__setitem__";
+    if (igual(op, "~")) return "__invert__";
+    return "__op__";
+}
 
+static void registrar_classe(Node *c) {
+    Classe *cl = calloc(1, sizeof(Classe));
+    cl->nome = dup(c->s);
+    cl->no = c;
+    cl->eh_enum = c->k == N_ENUM;
+    if (c->k == N_CLASS) cl->tparams = filho(c, 4);
+    if (c->k == N_CLASS) {
+        Node *ext = c->c[0], *impl = c->c[1], *with = c->c[2];
+        if (ext && ext->k == N_TYPE) cl->super_ = dup(ext->s);
+        for (int i = 0; impl && i < impl->n; i++)
+            if (igual(impl->c[i]->s, "Exception")) cl->excecao = 1;
+        if (ext && (igual(ext->s, "Error") || igual(ext->s, "Exception"))) cl->excecao = 2;
+        for (int i = 0; with && i < with->n; i++) poe(&cl->mixins, with->c[i]->s);
+    }
+    Node *membros = c->k == N_CLASS ? c->c[3] : c->c[1];
+    for (int i = 0; membros && i < membros->n; i++) {
+        Node *m = membros->c[i];
+        if (m->k == N_DECLS)
+            for (int j = 0; j < m->n; j++) novo_membro(cl, m->c[j]->s, M_CAMPO, (m->c[j]->flag & D_STATIC) != 0, m->c[j]->c[0]);
+        else if (m->k == N_FUNC && !(m->flag & F_OPERATOR))
+            novo_membro(cl, m->s, (m->flag & F_GETTER) ? M_GETTER : (m->flag & F_SETTER) ? M_SETTER : M_METODO,
+                        (m->flag & F_STATIC) != 0, m->c[0]);
+        else if (m->k == N_CTOR)
+            for (int j = 0; m->c[0] && j < m->c[0]->n; j++)
+                if (m->c[0]->c[j]->flag2 == PP_THIS && !membro_de(cl, m->c[0]->c[j]->s))
+                    novo_membro(cl, m->c[0]->c[j]->s, M_CAMPO, 0, m->c[0]->c[j]->c[0]);
+    }
+    if (cl->eh_enum) {
+        novo_membro(cl, "name", M_CAMPO, 0, NULL);
+        novo_membro(cl, "index", M_CAMPO, 0, NULL);
+        novo_membro(cl, "values", M_CAMPO, 1, NULL);
+        for (int i = 0; i < c->c[0]->n; i++) novo_membro(cl, c->c[0]->c[i]->s, M_CAMPO, 1, NULL);
+    }
+    cl->prox = classes;
+    classes = cl;
+}
+
+static Node *tipo_campo(Classe *c, const char *nome) {
+    Membro *m = membro_de(c, nome);
+    return m ? m->tipo : NULL;
+}
 
 /* Corpo de um construtor (unnamed -> __init__, named -> _init_nome) */
+static void gerar_construtor(Classe *cl, Node *ctor, int ind, const char *nome_metodo, Node *campos) {
+    Node *ps = ctor ? ctor->c[0] : NULL, *inits = ctor ? ctor->c[1] : NULL, *body = ctor ? ctor->c[2] : NULL;
 
+    Func *novo = calloc(1, sizeof(Func));
+    novo->pai = fn; novo->classe = cl;
+    Func *salvo_fn = fn;
+    SB *salvo_cur = cur;
+    fn = novo;
+    poe(&novo->nomes_py, "self");
+    abre_escopo();
+    for (int i = 0; ps && i < ps->n; i++)
+        if (ps->c[i]->flag2 == PP_NORMAL) declarar(ps->c[i]->s, ps->c[i]->c[0], V_LOCAL, 0);
+        else {
+            /* this.x / super.x: o parâmetro tem o nome do campo */
+            Var *v = calloc(1, sizeof(Var));
+            v->dart = dup(ps->c[i]->s); v->py = nome_py(ps->c[i]->s); v->k = V_LOCAL; v->dono = fn;
+            v->tipo = ps->c[i]->c[0] ? ps->c[i]->c[0] : tipo_campo(cl, ps->c[i]->s);
+            v->prox = esc->vars; esc->vars = v;
+        }
+    char *params = params_py(ps, 1, 1, NULL);
+
+    SB corpo = {0};
+    sb_add(&corpo, "");
+    cur = &corpo;
+    int i1 = ind + 1;
+    for (int i = 0; ps && i < ps->n; i++)
+        if (ps->c[i]->flag2 == PP_NORMAL && tipo_eh(ps->c[i]->c[0], "double")) {
+            Var *v = achar_var(ps->c[i]->s);
+            linha(i1, "%s = dbl(%s)", v->py, v->py);
+        }
+    /* 1. campos com inicializador (e campos sem valor recebem null) */
+    for (int i = 0; campos && i < campos->n; i++) {
+        Node *d = campos->c[i];
+        if (d->flag & D_STATIC) continue;
+        if ((d->flag & D_LATE) && d->c[1]) continue;
+        int via_param = 0;
+        for (int j = 0; ps && j < ps->n; j++) if (ps->c[j]->flag2 == PP_THIS && igual(ps->c[j]->s, d->s)) via_param = 1;
+        for (int j = 0; inits && j < inits->n; j++) if (inits->c[j]->k == N_INIT_FIELD && igual(inits->c[j]->s, d->s)) via_param = 1;
+        if (via_param && !d->c[1]) continue;
+        ind_stmt = i1;
+        int salvo = em_const; if (d->flag & D_CONST) em_const = 1;
+        linha(i1, "self.%s = %s", nome_py(d->s), d->c[1] ? valor_para(d->c[0], d->c[1]) : "None");
+        em_const = salvo;
+    }
+    /* 2. parâmetros this.x */
+    for (int i = 0; ps && i < ps->n; i++) {
+        Node *p = ps->c[i];
+        if (p->flag2 != PP_THIS) continue;
+        Node *t = p->c[0] ? p->c[0] : tipo_campo(cl, p->s);
+        if (t && t->k == N_TYPE && igual(t->s, "double")) linha(i1, "self.%s = dbl(%s)", nome_py(p->s), nome_py(p->s));
+        else linha(i1, "self.%s = %s", nome_py(p->s), nome_py(p->s));
+    }
+    /* 3. lista de inicialização */
+    int chamou_super = 0;
+    SB super_args = {0};
+    sb_add(&super_args, "");
+    for (int i = 0; ps && i < ps->n; i++)
+        if (ps->c[i]->flag2 == PP_SUPER) {
+            if (super_args.n) sb_add(&super_args, ", ");
+            if (ps->c[i]->flag >= P_NOMEADO) sb_add(&super_args, fmt("%s=%s", nome_py(ps->c[i]->s), nome_py(ps->c[i]->s)));
+            else sb_add(&super_args, nome_py(ps->c[i]->s));
+        }
+    for (int i = 0; inits && i < inits->n; i++) {
+        Node *it = inits->c[i];
+        ind_stmt = i1;
+        if (it->k == N_INIT_FIELD) {
+            Node *t = tipo_campo(cl, it->s);
+            linha(i1, "self.%s = %s", nome_py(it->s), valor_para(t, it->c[0]));
+        } else if (it->k == N_INIT_SUPER) {
+            char *a = args_py(it->c[0]);
+            char *todos = super_args.n && *a ? fmt("%s, %s", super_args.b, a) : super_args.n ? super_args.b : a;
+            if (it->s) linha(i1, "super()._init_%s(%s)", it->s, todos);
+            else linha(i1, "super().__init__(%s)", todos);
+            chamou_super = 1;
+        } else if (it->k == N_INIT_THIS) {
+            if (it->s) linha(i1, "self._init_%s(%s)", it->s, args_py(it->c[0]));
+            else linha(i1, "self.__init__(%s)", args_py(it->c[0]));
+            chamou_super = 1;
+        } else if (it->k == N_INIT_ASSERT) {
+            linha(i1, "assert_(%s)", args_py(it->c[0]));
+        }
+    }
+    if (!chamou_super && cl->super_ && achar_classe(cl->super_)) {
+        linha(i1, "super().__init__(%s)", super_args.b);
+    } else if (!chamou_super && cl->excecao) {
+        linha(i1, "Exception.__init__(self)");
+    }
+    /* 4. corpo */
+    if (body && body->k == N_BLOCK) for (int i = 0; i < body->n; i++) comando(body->c[i], i1);
+    if (corpo.n == 0) linha(i1, "pass");
+    fecha_escopo();
+    cur = salvo_cur;
+    fn = salvo_fn;
+    linha(0, "");
+    linha(ind, "def %s(%s):", nome_metodo, params);
+    for (int i = 0; i < novo->globais.n; i++) linha(ind + 1, "global %s", novo->globais.v[i]);
+    for (int i = 0; i < novo->nonlocais.n; i++) linha(ind + 1, "nonlocal %s", novo->nonlocais.v[i]);
+    sb_add(cur, corpo.b);
+}
+
+static void gerar_classe(Node *c) {
+    Classe *cl = achar_classe(c->s);
+    Node *membros = c->k == N_CLASS ? c->c[3] : c->c[1];
+    int ind = 0;
+
+    /* bases */
+    SB bases = {0};
+    sb_add(&bases, "");
+    for (int i = cl->mixins.n - 1; i >= 0; i--) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, cl->mixins.v[i]); }
+    if (cl->eh_enum) sb_add(&bases, bases.n ? ", DartEnum" : "DartEnum");
+    else if (cl->super_ && achar_classe(cl->super_)) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, cl->super_); }
+    else if (cl->excecao == 2 && igual(cl->super_, "Error")) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, "ErrorBase"); }
+    else if (cl->excecao) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, "DartExceptionBase"); }
+    else if (cl->super_ && nome_core(cl->super_)) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, nome_core(cl->super_)); }
+    else if (cl->super_ && (igual(cl->super_, "StateError") || igual(cl->super_, "ArgumentError") ||
+                            igual(cl->super_, "FormatException") || igual(cl->super_, "RangeError") ||
+                            igual(cl->super_, "UnsupportedError"))) { if (bases.n) sb_add(&bases, ", "); sb_add(&bases, cl->super_); }
+    else if (!bases.n) sb_add(&bases, "DartObject");
+
+    linha(ind, "class %s(%s):", cl->nome, bases.b);
+    size_t inicio = cur->n;
+
+    Node *campos = mk(N_BLOCK, NULL);
+    for (int i = 0; membros && i < membros->n; i++) {
+        Node *m = membros->c[i];
+        if (m->k == N_DECLS) for (int j = 0; j < m->n; j++) add(campos, m->c[j]);
+    }
+
+    Func *salvo_fn = fn;
+    Func cls_fn = {0};
+    cls_fn.pai = fn; cls_fn.classe = cl; cls_fn.estatico = 1;
+    fn = &cls_fn;
+    abre_escopo();
+
+    /* campos estáticos e campos late (descritores) */
+    for (int i = 0; i < campos->n; i++) {
+        Node *d = campos->c[i];
+        ind_stmt = ind + 1;
+        if (d->flag & D_STATIC) {
+            int salvo = em_const; if (d->flag & D_CONST) em_const = 1;
+            linha(ind + 1, "%s = %s", nome_py(d->s), d->c[1] ? valor_para(d->c[0], d->c[1]) : "None");
+            em_const = salvo;
+        } else if ((d->flag & D_LATE) && d->c[1]) {
+            cls_fn.estatico = 0;
+            char *e = e_s(d->c[1]);
+            cls_fn.estatico = 1;
+            linha(ind + 1, "%s = Late(lambda self: %s)", nome_py(d->s), e);
+        }
+    }
+    fecha_escopo();
+    fn = salvo_fn;
+
+    /* construtores */
+    Node *sem_nome = NULL, *fabrica = NULL;
+    int tem_ctor = 0;
+    for (int i = 0; membros && i < membros->n; i++) {
+        Node *m = membros->c[i];
+        if (m->k != N_CTOR) continue;
+        tem_ctor = 1;
+        if (m->flag & F_FACTORY) {
+            if (!m->s2) fabrica = m;
+            continue;
+        }
+        if (!m->s2) sem_nome = m;
+    }
+    if (cl->eh_enum) {
+        /* enum: __init__(nome, índice, ...) */
+        Node *ps = sem_nome ? sem_nome->c[0] : NULL;
+        Node *ctor2 = mk(N_CTOR, cl->nome);
+        Node *ps2 = mk(N_PARAMS, NULL);
+        Node *p1 = mk(N_PARAM, "_nome"); add(p1, NULL); add(p1, NULL);
+        Node *p2 = mk(N_PARAM, "_indice"); add(p2, NULL); add(p2, NULL);
+        add(ps2, p1); add(ps2, p2);
+        junta(ps2, ps);
+        add(ctor2, ps2);
+        Node *inits = mk(N_INITS, NULL);
+        junta(inits, sem_nome ? sem_nome->c[1] : NULL);
+        add(ctor2, inits);
+        Node *b = mk(N_BLOCK, NULL);
+        add(b, mk1(N_EXPRSTMT, NULL, mk2(N_CALL, NULL, mk1(N_MEMBER, "__init__", mk(N_ID, "\001DartEnum")),
+                                        add(add(add(mk(N_ARGS, NULL), mk(N_THIS, NULL)), mk(N_ID, "\001_nome")), mk(N_ID, "\001_indice")))));
+        if (sem_nome && sem_nome->c[2]) junta(b, sem_nome->c[2]);
+        add(ctor2, b);
+        Var *v1 = NULL; (void)v1;
+        gerar_construtor(cl, ctor2, ind + 1, "__init__", campos);
+    } else if (fabrica) {
+        /* factory sem nome: __new__ devolve o objeto da fábrica */
+        Node *f = mk(N_FUNC, "__new__");
+        add(f, NULL); add(f, NULL); add(f, fabrica->c[0]); add(f, fabrica->c[2]);
+        f->flag = (fabrica->flag & F_ARROW) | F_STATIC;
+        gerar_funcao(f, ind + 1, cl, "_fabrica");
+        linha(ind + 1, "def __new__(cls, *a, **k):");
+        linha(ind + 2, "if getattr(cls, '_construindo', False):");
+        linha(ind + 3, "return object.__new__(cls)");
+        linha(ind + 2, "return cls._fabrica(*a, **k)");
+        linha(ind + 1, "def __init__(self, *a, **k):");
+        linha(ind + 2, "pass");
+    } else if (sem_nome || !tem_ctor || campos->n) {
+        gerar_construtor(cl, sem_nome, ind + 1, "__init__", campos);
+    }
+    for (int i = 0; membros && i < membros->n; i++) {
+        Node *m = membros->c[i];
+        if (m->k != N_CTOR || !m->s2) continue;
+        if (m->flag & F_FACTORY) {
+            Node *f = mk(N_FUNC, m->s2);
+            add(f, NULL); add(f, NULL); add(f, m->c[0]); add(f, m->c[2]);
+            f->flag = (m->flag & F_ARROW) | F_STATIC;
+            gerar_funcao(f, ind + 1, cl, NULL);
+            continue;
+        }
+        gerar_construtor(cl, m, ind + 1, fmt("_init_%s", m->s2), campos);
+        Node *ps = m->c[0];
+        Func tmp = {0}; tmp.pai = fn; Func *sf = fn; fn = &tmp;
+        abre_escopo();
+        for (int j = 0; ps && j < ps->n; j++) declarar(ps->c[j]->s, ps->c[j]->c[0], V_LOCAL, 0);
+        char *params = params_py(ps, 0, 0, NULL);
+        SB chamada = {0};
+        sb_add(&chamada, "");
+        for (int j = 0; ps && j < ps->n; j++) {
+            if (chamada.n) sb_add(&chamada, ", ");
+            char *nm = nome_py(ps->c[j]->s);
+            sb_add(&chamada, ps->c[j]->flag >= P_NOMEADO ? fmt("%s=%s", nm, nm) : nm);
+        }
+        fecha_escopo();
+        fn = sf;
+        linha(0, "");
+        linha(ind + 1, "@classmethod");
+        linha(ind + 1, "def %s(cls%s%s):", nome_py(m->s2), *params ? ", " : "", params);
+        linha(ind + 2, "cls._construindo = True");
+        linha(ind + 2, "obj = cls.__new__(cls)");
+        linha(ind + 2, "cls._construindo = False");
+        linha(ind + 2, "obj._init_%s(%s)", m->s2, chamada.b);
+        linha(ind + 2, "return obj");
+    }
+
+    /* métodos, operadores, getters e setters */
+    Nomes props = {0};
+    int tem_eq = 0, tem_hash = 0;
+    for (int i = 0; membros && i < membros->n; i++) {
+        Node *m = membros->c[i];
+        if (m->k != N_FUNC) continue;
+        if (m->flag & F_ABSTRACT) continue;
+        if (m->flag & F_OPERATOR) {
+            const char *nm = op_metodo(m->s, m->c[2] ? m->c[2]->n : 0);
+            if (igual(nm, "__eq__")) tem_eq = 1;
+            gerar_funcao(m, ind + 1, cl, nm);
+            continue;
+        }
+        if (m->flag & (F_GETTER | F_SETTER)) {
+            if (igual(m->s, "hashCode")) tem_hash = 1;
+            const char *pre = (m->flag & F_GETTER) ? "_get_" : "_set_";
+            gerar_funcao(m, ind + 1, cl, fmt("%s%s", pre, nome_py(m->s)));
+            poe(&props, m->s);
+            continue;
+        }
+        gerar_funcao(m, ind + 1, cl, NULL);
+    }
+    if (props.n) linha(0, "");
+    for (int i = 0; i < props.n; i++) {
+        int g = 0, s = 0, est = 0;
+        for (int j = 0; j < membros->n; j++) {
+            Node *m = membros->c[j];
+            if (m->k == N_FUNC && igual(m->s, props.v[i])) {
+                if (m->flag & F_GETTER) g = 1;
+                if (m->flag & F_SETTER) s = 1;
+                if (m->flag & F_STATIC) est = 1;
+            }
+        }
+        char *nm = nome_py(props.v[i]);
+        if (est) linha(ind + 1, "%s = classproperty(_get_%s.__func__)", nm, nm);
+        else if (g && !s) {
+            /* getter herdado com setter na superclasse? usa só o getter */
+            linha(ind + 1, "%s = property(_get_%s)", nm, nm);
+        } else linha(ind + 1, "%s = property(%s, %s)", nm, g ? fmt("_get_%s", nm) : "None", s ? fmt("_set_%s", nm) : "None");
+    }
+    if (tem_eq && tem_hash) linha(ind + 1, "def __hash__(self):\n%s        return self.hashCode", "");
+    else if (tem_eq) linha(ind + 1, "__hash__ = DartObject.__hash__");
+    if (cur->n == inicio) linha(ind + 1, "pass");
+    linha(0, "");
+
+    /* valores do enum */
+    if (cl->eh_enum) {
+        Node *vals = c->c[0];
+        SB lista = {0};
+        sb_add(&lista, "");
+        for (int i = 0; i < vals->n; i++) {
+            Node *v = vals->c[i];
+            char *a = v->n ? args_py(v->c[0]) : strdup("");
+            linha(0, "%s.%s = %s('%s', %d%s%s)", cl->nome, nome_py(v->s), cl->nome, v->s, i, *a ? ", " : "", a);
+            if (i) sb_add(&lista, ", ");
+            sb_add(&lista, fmt("%s.%s", cl->nome, nome_py(v->s)));
+        }
+        linha(0, "%s.values = const_list([%s])", cl->nome, lista.b);
+        linha(0, "");
+    }
+}
 
 /* ============================================================
  * 7. Programa
@@ -1674,7 +2179,7 @@ void gerar_python(Node *prog, FILE *out, const char *origem) {
     int tem_main = 0, main_args = 0;
     for (int i = 0; i < prog->n; i++) {
         Node *t = prog->c[i];
-        if (t->k == N_CLASS || t->k == N_ENUM) erro(t, "classes e enums ainda não são suportados");
+        if (t->k == N_CLASS || t->k == N_ENUM) registrar_classe(t);
         else if (t->k == N_TYPEDEF) {
             if (t->c[0] && t->c[0]->k == N_FTYPE) poe(&typedefs_funcao, t->s);
         } else if (t->k == N_FUNC) {
@@ -1719,7 +2224,8 @@ void gerar_python(Node *prog, FILE *out, const char *origem) {
     for (int i = 0; i < prog->n; i++) {
         Node *t = prog->c[i];
         ind_stmt = 0;
-        if (t->k == N_FUNC) { linha(0, ""); gerar_funcao(t, 0, NULL, NULL); linha(0, ""); }
+        if (t->k == N_CLASS || t->k == N_ENUM) { linha(0, ""); gerar_classe(t); }
+        else if (t->k == N_FUNC) { linha(0, ""); gerar_funcao(t, 0, NULL, NULL); linha(0, ""); }
         else if (t->k == N_EXTENSION) erro(t, "extension methods não são suportados");
     }
     int teve = 0;

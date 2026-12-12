@@ -2,33 +2,27 @@
 
 Transpilador de Dart 3 (linguagem de origem) para Python 3 (linguagem de destino), feito com **Flex** e **Bison** em **C**.
 
-## Etapa 3: geração de código Python (núcleo da linguagem)
+## Etapa 4: classes, coleções, records e exceções
 
-```
-programa.dart → Flex → pré-processamento → Bison → AST → gerador (C) → programa.py + dart_rt.py
-```
+Além do núcleo da linguagem (etapa 3), o gerador agora traduz:
 
-O gerador (`src/codegen.c`) já traduz:
+- **classes**: campos, construtores (com `this.x`, `super.x`, lista de inicialização, construtores nomeados e `factory`), métodos, membros `static`, getters e setters (`property`), sobrecarga de operadores (`+` vira `__add__`, `==` vira `__eq__`...), herança e mixins, campos `late` (calculados no primeiro acesso);
+- **enums**, inclusive com campos, construtor e métodos (`Categoria.alimento.taxa`);
+- **records** (`(nome: 'Ana', idade: 20)`, `(1, 2)`), com igualdade por valor;
+- **cascatas** (`obj..a = 1..m()`);
+- **coleções**: `Set` com ordem de inserção, `Map`, spread (`...`), `if` e `for` dentro de literais, `const` (objetos e listas constantes iguais são o mesmo objeto);
+- **exceções**: `throw`, `try`/`on`/`catch (e, s)`/`finally`, `rethrow`, exceções da biblioteca de Dart (`FormatException`, `RangeError`, `StateError`...) e exceções do próprio programa;
+- `break` com rótulo.
 
-- tipos básicos, declarações e atribuições (`var`, `final`, `const`, tipos explícitos e anuláveis);
-- entrada e saída padrão: `print`, `stdin.readLineSync()`, `stdout.write`, e interpolação de strings (`'$x'`, `'${expr}'` viram f-strings);
-- operadores aritméticos, relacionais e lógicos, `??`, `??=`, `++`, `--`, atribuições compostas, ternário;
-- `if`/`else if`/`else`, `switch` com constantes, `for`, `for-in`, `while`, `do-while`, `break`, `continue`;
-- funções com parâmetros posicionais, opcionais (`[ ]`) e nomeados (`{ }`, `required`), funções locais, funções anônimas e closures (com `nonlocal`/`global` quando necessário).
-
-O código gerado importa `dart_rt.py`, uma biblioteca de suporte que o `dart2py` grava ao lado da saída. Ela reproduz o comportamento de Dart onde o Python é diferente: `print(true)` mostra `true`, `~/` trunca para zero, `%` nunca é negativo, `1 / 0` vale `Infinity`, `length` conta unidades UTF-16, e métodos como `where`, `map`, `fold`, `toStringAsFixed` e `padLeft` funcionam sobre os tipos do Python.
-
-Ainda não traduzidos (o `dart2py` avisa com erro de tradução): classes, enums, records, exceções, cascatas, padrões de Dart 3, `async`/`await` e geradores.
+Ainda não traduzidos: padrões de Dart 3 (switch expression, if-case, desestruturação), genéricos reificados, `async`/`await`, geradores e streams.
 
 ## Como compilar e executar
-
-Precisa de `flex`, `bison`, `gcc`, `make` e Python 3.10 ou mais novo.
 
 ```bash
 cd transpilador
 make
-./dart2py ../exemplos-origem/05_escopo_closures.dart -o saida/escopo.py
-python3 saida/escopo.py
-make test        # testes/*.dart: transpila, executa (com testes/*.entrada na entrada) e compara com .saida
-make exemplos    # tenta os 18 exemplos da 1ª unidade e confere com os comentários
+./dart2py ../exemplos-origem/09_funcoes.dart -o saida/funcoes.py
+python3 saida/funcoes.py
+make test
+make exemplos
 ```
