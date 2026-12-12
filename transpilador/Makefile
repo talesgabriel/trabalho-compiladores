@@ -1,10 +1,10 @@
 # Makefile do dart2py: transpilador Dart -> Python (Flex + Bison + C)
-# Etapa 1: análise léxica
+# Etapa 2: análise léxica e sintática
 CC      = gcc
-CFLAGS  = -Wall -Wno-unused-function -O1 -g -Isrc -Ibuild
+CFLAGS  = -Wall -Wno-unused-function -Wno-unused-but-set-variable -O1 -g -Isrc -Ibuild
 BIN     = dart2py
 
-OBJS = build/parser.tab.o build/lex.flx.o build/tokens.o build/main.o
+OBJS = build/parser.tab.o build/lex.flx.o build/tokens.o build/ast.o build/main.o
 
 all: $(BIN)
 
@@ -23,7 +23,7 @@ build/lex.flx.c: src/lexer.l build/parser.tab.h | build
 build/%.o: build/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: src/%.c build/parser.tab.h | build
+build/%.o: src/%.c src/ast.h build/parser.tab.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 test: $(BIN)

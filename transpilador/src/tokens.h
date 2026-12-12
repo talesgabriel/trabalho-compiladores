@@ -26,7 +26,4 @@ void lexer_ler_texto(const char *texto, int linha);
 /* yylex usado pelo Bison: devolve os tokens do vetor */
 int yylex(void);
 
-extern const char *arquivo_atual;
-extern int linha_atual;
-
 #endif

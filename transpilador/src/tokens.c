@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ast.h"
 #include "parser.tab.h"
 #include "tokens.h"
 
@@ -27,7 +28,6 @@ int ntoks = 0;
 static int captoks = 0;
 static int pos = 0;
 const char *arquivo_atual = "entrada";
-int linha_atual = 1;
 
 void tokens_reset(void) { ntoks = 0; pos = 0; }
 
