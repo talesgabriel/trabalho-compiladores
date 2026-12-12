@@ -4,7 +4,7 @@ Repositório do trabalho da disciplina de Compiladores (semestre 2026.2): o **da
 
 O repositório reúne o transpilador e os programas de exemplo na linguagem de origem, que demonstram conceitos de linguagens de programação: tipos, escopo, operadores, controle de fluxo, subprogramas, genéricos, concorrência, exceções e eventos.
 
-Situação atual do transpilador: **análises léxica (Flex) e sintática (Bison) prontas, com a árvore sintática**.
+Situação atual do transpilador: **léxico, sintático e geração de Python para o núcleo da linguagem**.
 
 ## Estrutura
 
@@ -26,7 +26,8 @@ Situação atual do transpilador: **análises léxica (Flex) e sintática (Bison
 ```bash
 cd transpilador
 make
-./dart2py ../exemplos-origem/01_tipos_basicos.dart --ast  # mostra a árvore sintática
+./dart2py ../exemplos-origem/01_tipos_basicos.dart -o saida/tipos.py
+python3 saida/tipos.py
 ```
 
 Mais detalhes em [`transpilador/README.md`](transpilador/README.md).

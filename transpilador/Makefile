@@ -1,10 +1,10 @@
 # Makefile do dart2py: transpilador Dart -> Python (Flex + Bison + C)
-# Etapa 2: análise léxica e sintática
 CC      = gcc
 CFLAGS  = -Wall -Wno-unused-function -Wno-unused-but-set-variable -O1 -g -Isrc -Ibuild
 BIN     = dart2py
 
-OBJS = build/parser.tab.o build/lex.flx.o build/tokens.o build/ast.o build/main.o
+OBJS = build/parser.tab.o build/lex.flx.o build/tokens.o build/ast.o build/codegen.o \
+       build/runtime.o build/main.o
 
 all: $(BIN)
 
@@ -20,6 +20,12 @@ build/parser.tab.c build/parser.tab.h: src/parser.y | build
 build/lex.flx.c: src/lexer.l build/parser.tab.h | build
 	flex -o build/lex.flx.c src/lexer.l
 
+# A biblioteca de suporte (runtime/dart_rt.py) vai embutida no executável
+build/runtime.c: runtime/dart_rt.py | build
+	@echo "const char *RUNTIME_PY =" > $@
+	@sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' $< >> $@
+	@echo ";" >> $@
+
 build/%.o: build/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -29,7 +35,10 @@ build/%.o: src/%.c src/ast.h build/parser.tab.h | build
 test: $(BIN)
 	@./testes/rodar.sh
 
-clean:
-	rm -rf build $(BIN)
+exemplos: $(BIN)
+	@./testes/rodar_exemplos.sh
 
-.PHONY: all test clean
+clean:
+	rm -rf build $(BIN) saida-exemplos
+
+.PHONY: all test exemplos clean
